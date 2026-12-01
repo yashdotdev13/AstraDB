@@ -20,6 +20,9 @@ import java.util.function.Function;
  *
  * <p>Supports single-column and composite join keys. NULL join keys do not match, following SQL
  * equality semantics.
+ *
+ * <p>The build side is materialized into a hash table, while the probe side and join results are
+ * processed incrementally.
  */
 public final class HashJoinOperator implements PhysicalOperator {
 
@@ -28,9 +31,17 @@ public final class HashJoinOperator implements PhysicalOperator {
   private final List<Function<RelationalRow, Object>> leftKeyExtractors;
   private final List<Function<RelationalRow, Object>> rightKeyExtractors;
 
-  private RowIterator activeIterator;
+  private HashJoinRowIterator activeIterator;
   private boolean opened;
   private boolean closed;
+
+  private long buildRowsRead;
+  private long buildRowsIndexed;
+  private long distinctBuildKeys;
+  private long probeRowsRead;
+  private long probeRowsWithMatches;
+  private long outputRows;
+  private boolean completed;
 
   /**
    * Creates a single-column INNER HASH JOIN operator.
@@ -84,6 +95,22 @@ public final class HashJoinOperator implements PhysicalOperator {
     }
   }
 
+  /**
+   * Returns an immutable snapshot of the metrics collected so far.
+   *
+   * @return current execution metrics
+   */
+  public HashJoinMetrics metrics() {
+    return new HashJoinMetrics(
+        buildRowsRead,
+        buildRowsIndexed,
+        distinctBuildKeys,
+        probeRowsRead,
+        probeRowsWithMatches,
+        outputRows,
+        completed);
+  }
+
   @Override
   public RowIterator open() {
     if (closed) {
@@ -98,48 +125,51 @@ public final class HashJoinOperator implements PhysicalOperator {
 
     try {
       Map<List<Object>, List<RelationalRow>> hashTable = buildHashTable();
-      List<RelationalRow> leftRows = readAll(leftInput);
-      List<RelationalRow> result = new ArrayList<>();
 
-      for (RelationalRow leftRow : leftRows) {
-        List<Object> key = extractKey(leftRow, leftKeyExtractors);
+      RowIterator probeIterator = leftInput.open();
 
-        // SQL equality does not match rows containing NULL join-key components.
-        if (key == null) {
-          continue;
-        }
+      activeIterator = new HashJoinRowIterator(hashTable, probeIterator);
 
-        List<RelationalRow> matches = hashTable.get(key);
-
-        if (matches == null) {
-          continue;
-        }
-
-        for (RelationalRow rightRow : matches) {
-          result.add(combine(leftRow, rightRow));
-        }
-      }
-
-      activeIterator = new ListRowIterator(result);
       return activeIterator;
     } catch (RuntimeException exception) {
-      close();
+      try {
+        close();
+      } catch (RuntimeException closeException) {
+        exception.addSuppressed(closeException);
+      }
+
       throw exception;
     }
   }
 
+  /**
+   * Builds the hash table directly from the right-side iterator.
+   *
+   * <p>Duplicate keys retain their original input order. Rows with NULL join-key components are
+   * excluded according to SQL equality semantics.
+   *
+   * @return hash table containing right-side rows
+   */
   private Map<List<Object>, List<RelationalRow>> buildHashTable() {
     Map<List<Object>, List<RelationalRow>> hashTable = new HashMap<>();
 
-    for (RelationalRow rightRow : readAll(rightInput)) {
-      List<Object> key = extractKey(rightRow, rightKeyExtractors);
+    try (RowIterator iterator = rightInput.open()) {
+      while (iterator.hasNext()) {
+        RelationalRow rightRow = iterator.next();
+        buildRowsRead++;
 
-      if (key == null) {
-        continue;
+        List<Object> key = extractKey(rightRow, rightKeyExtractors);
+
+        if (key == null) {
+          continue;
+        }
+
+        hashTable.computeIfAbsent(key, ignored -> new ArrayList<>()).add(rightRow);
+        buildRowsIndexed++;
       }
-
-      hashTable.computeIfAbsent(key, ignored -> new ArrayList<>()).add(rightRow);
     }
+
+    distinctBuildKeys = hashTable.size();
 
     return hashTable;
   }
@@ -162,18 +192,7 @@ public final class HashJoinOperator implements PhysicalOperator {
     return List.copyOf(key);
   }
 
-  private List<RelationalRow> readAll(PhysicalOperator input) {
-    List<RelationalRow> rows = new ArrayList<>();
-
-    try (RowIterator iterator = input.open()) {
-      while (iterator.hasNext()) {
-        rows.add(iterator.next());
-      }
-    }
-
-    return rows;
-  }
-
+  /** Normalizes numeric values so numerically equivalent values produce equivalent hash keys. */
   private Object normalizeKey(Object key) {
     if (key instanceof Number number) {
       return new BigDecimal(number.toString()).stripTrailingZeros();
@@ -182,10 +201,16 @@ public final class HashJoinOperator implements PhysicalOperator {
     return key;
   }
 
+  /**
+   * Combines a matching left row and right row.
+   *
+   * <p>Left-side values are placed before right-side values.
+   */
   private RelationalRow combine(RelationalRow leftRow, RelationalRow rightRow) {
     List<Object> values = new ArrayList<>(leftRow.size() + rightRow.size());
     values.addAll(leftRow.values());
     values.addAll(rightRow.values());
+
     return new RelationalRow(values);
   }
 
@@ -197,40 +222,163 @@ public final class HashJoinOperator implements PhysicalOperator {
 
     closed = true;
 
+    RuntimeException failure = null;
+
     if (activeIterator != null) {
-      activeIterator.close();
+      try {
+        activeIterator.closeFromOperator();
+      } catch (RuntimeException exception) {
+        failure = exception;
+      }
     }
 
-    leftInput.close();
-    rightInput.close();
+    try {
+      leftInput.close();
+    } catch (RuntimeException exception) {
+      if (failure == null) {
+        failure = exception;
+      } else {
+        failure.addSuppressed(exception);
+      }
+    }
+
+    try {
+      rightInput.close();
+    } catch (RuntimeException exception) {
+      if (failure == null) {
+        failure = exception;
+      } else {
+        failure.addSuppressed(exception);
+      }
+    }
+
+    if (failure != null) {
+      throw failure;
+    }
   }
 
-  private static final class ListRowIterator implements RowIterator {
+  /**
+   * Iterator that incrementally probes the hash table and produces joined rows.
+   *
+   * <p>It retains only the current probe row, its matching build-side rows, and the next output
+   * row. It does not materialize the complete probe input or join result.
+   */
+  private final class HashJoinRowIterator implements RowIterator {
 
-    private final java.util.Iterator<RelationalRow> delegate;
-    private boolean closed;
+    private final Map<List<Object>, List<RelationalRow>> hashTable;
+    private final RowIterator probeIterator;
 
-    private ListRowIterator(List<RelationalRow> rows) {
-      this.delegate = rows.iterator();
+    private RelationalRow currentProbeRow;
+    private List<RelationalRow> currentMatches;
+    private int matchIndex;
+
+    private RelationalRow nextRow;
+    private boolean nextRowReady;
+    private boolean iteratorClosed;
+
+    private HashJoinRowIterator(
+        Map<List<Object>, List<RelationalRow>> hashTable, RowIterator probeIterator) {
+      this.hashTable = hashTable;
+      this.probeIterator = probeIterator;
     }
 
     @Override
     public boolean hasNext() {
-      return !closed && delegate.hasNext();
+      if (iteratorClosed) {
+        return false;
+      }
+
+      if (nextRowReady) {
+        return true;
+      }
+
+      try {
+        while (true) {
+          // Emit remaining matches for the current probe row.
+          if (currentMatches != null && matchIndex < currentMatches.size()) {
+            RelationalRow rightRow = currentMatches.get(matchIndex++);
+            nextRow = combine(currentProbeRow, rightRow);
+            nextRowReady = true;
+
+            return true;
+          }
+
+          currentProbeRow = null;
+          currentMatches = null;
+          matchIndex = 0;
+
+          // No more probe rows means the join is complete.
+          if (!probeIterator.hasNext()) {
+            completed = true;
+            HashJoinOperator.this.close();
+            return false;
+          }
+
+          // Read exactly one probe row at a time.
+          currentProbeRow = probeIterator.next();
+          probeRowsRead++;
+
+          List<Object> key = extractKey(currentProbeRow, leftKeyExtractors);
+
+          // NULL join keys cannot match under SQL equality semantics.
+          if (key == null) {
+            continue;
+          }
+
+          currentMatches = hashTable.get(key);
+
+          if (currentMatches == null || currentMatches.isEmpty()) {
+            continue;
+          }
+
+          probeRowsWithMatches++;
+        }
+      } catch (RuntimeException exception) {
+        try {
+          HashJoinOperator.this.close();
+        } catch (RuntimeException closeException) {
+          exception.addSuppressed(closeException);
+        }
+
+        throw exception;
+      }
     }
 
     @Override
     public RelationalRow next() {
-      if (closed || !delegate.hasNext()) {
+      if (!hasNext()) {
         throw new NoSuchElementException("No more rows available");
       }
 
-      return delegate.next();
+      RelationalRow result = nextRow;
+
+      nextRow = null;
+      nextRowReady = false;
+      outputRows++;
+
+      return result;
     }
 
     @Override
     public void close() {
-      closed = true;
+      HashJoinOperator.this.close();
+    }
+
+    /** Releases iterator-owned resources without recursively closing the parent operator. */
+    private void closeFromOperator() {
+      if (iteratorClosed) {
+        return;
+      }
+
+      iteratorClosed = true;
+      nextRow = null;
+      nextRowReady = false;
+      currentProbeRow = null;
+      currentMatches = null;
+
+      hashTable.clear();
+
+      probeIterator.close();
     }
   }
 }
