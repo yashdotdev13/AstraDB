@@ -7,7 +7,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Estimates the number of rows produced by basic filter predicates.
+ * Estimates the number of rows produced by basic filter predicates and joins.
  *
  * <p>Estimates are approximate and assume uniform value distribution when column statistics are
  * available.
@@ -16,18 +16,28 @@ public final class CardinalityEstimator {
 
   private final double defaultEqualitySelectivity;
   private final double defaultNullSelectivity;
+  private final double defaultJoinSelectivity;
 
   public CardinalityEstimator() {
-    this(0.1, 0.1);
+    this(0.1, 0.1, 0.1);
   }
 
   public CardinalityEstimator(double defaultEqualitySelectivity, double defaultNullSelectivity) {
+    this(defaultEqualitySelectivity, defaultNullSelectivity, 0.1);
+  }
+
+  public CardinalityEstimator(
+      double defaultEqualitySelectivity,
+      double defaultNullSelectivity,
+      double defaultJoinSelectivity) {
 
     validateSelectivity(defaultEqualitySelectivity, "Equality selectivity");
     validateSelectivity(defaultNullSelectivity, "Null selectivity");
+    validateSelectivity(defaultJoinSelectivity, "Join selectivity");
 
     this.defaultEqualitySelectivity = defaultEqualitySelectivity;
     this.defaultNullSelectivity = defaultNullSelectivity;
+    this.defaultJoinSelectivity = defaultJoinSelectivity;
   }
 
   /**
@@ -197,6 +207,7 @@ public final class CardinalityEstimator {
 
       selectivity = upperBound.subtract(min).doubleValue() / totalRange;
     }
+
     return Math.max(0.0, Math.min(nonNullRows, nonNullRows * selectivity));
   }
 
@@ -417,6 +428,126 @@ public final class CardinalityEstimator {
     }
 
     return tableStatistics.rowCount();
+  }
+
+  /**
+   * Estimates the number of rows produced by an INNER equi-join.
+   *
+   * <p>Uses non-null row counts and the maximum distinct-value count of the two join columns.
+   * Assumes uniform value distribution and that the smaller distinct-value domain is contained in
+   * the larger domain.
+   *
+   * <p>When statistics for either join column are unavailable, the configured default join
+   * selectivity is applied to the Cartesian product of the two tables.
+   *
+   * @param leftStatistics statistics for the left table
+   * @param leftColumn join column in the left table
+   * @param rightStatistics statistics for the right table
+   * @param rightColumn join column in the right table
+   * @return estimated number of rows produced by the INNER JOIN
+   */
+  public double estimateInnerJoin(
+      TableStatistics leftStatistics,
+      String leftColumn,
+      TableStatistics rightStatistics,
+      String rightColumn) {
+
+    Objects.requireNonNull(leftStatistics, "Left table statistics must not be null");
+    Objects.requireNonNull(rightStatistics, "Right table statistics must not be null");
+    Objects.requireNonNull(leftColumn, "Left join column must not be null");
+    Objects.requireNonNull(rightColumn, "Right join column must not be null");
+
+    Optional<ColumnStatistics> leftColumnStatistics =
+        leftStatistics.findColumnStatistics(leftColumn);
+    Optional<ColumnStatistics> rightColumnStatistics =
+        rightStatistics.findColumnStatistics(rightColumn);
+
+    if (leftColumnStatistics.isEmpty() || rightColumnStatistics.isEmpty()) {
+      return (double) leftStatistics.rowCount()
+          * rightStatistics.rowCount()
+          * defaultJoinSelectivity;
+    }
+
+    ColumnStatistics leftStats = leftColumnStatistics.get();
+    ColumnStatistics rightStats = rightColumnStatistics.get();
+
+    if (leftStats.distinctCount() == 0 || rightStats.distinctCount() == 0) {
+      return 0.0;
+    }
+
+    long leftNonNullRows = leftStatistics.rowCount() - leftStats.nullCount();
+    long rightNonNullRows = rightStatistics.rowCount() - rightStats.nullCount();
+
+    long maxDistinctCount = Math.max(leftStats.distinctCount(), rightStats.distinctCount());
+
+    return ((double) leftNonNullRows * rightNonNullRows) / maxDistinctCount;
+  }
+
+  /**
+   * Estimates the number of rows produced by a LEFT equi-join.
+   *
+   * <p>The estimate includes both matching rows and unmatched rows from the left table.
+   *
+   * <p>When both column statistics are available, the estimated fraction of matching left-side
+   * distinct values is based on the ratio of right-side distinct values to left-side distinct
+   * values. This assumes uniform distribution and containment of the smaller distinct-value domain
+   * in the larger domain.
+   *
+   * <p>When either column's statistics are unavailable, the INNER JOIN fallback estimate is used,
+   * with the result bounded below by the left table's row count.
+   *
+   * @param leftStatistics statistics for the left table
+   * @param leftColumn join column in the left table
+   * @param rightStatistics statistics for the right table
+   * @param rightColumn join column in the right table
+   * @return estimated number of rows produced by the LEFT JOIN
+   */
+  public double estimateLeftJoin(
+      TableStatistics leftStatistics,
+      String leftColumn,
+      TableStatistics rightStatistics,
+      String rightColumn) {
+
+    Objects.requireNonNull(leftStatistics, "Left table statistics must not be null");
+    Objects.requireNonNull(rightStatistics, "Right table statistics must not be null");
+    Objects.requireNonNull(leftColumn, "Left join column must not be null");
+    Objects.requireNonNull(rightColumn, "Right join column must not be null");
+
+    Optional<ColumnStatistics> leftColumnStatistics =
+        leftStatistics.findColumnStatistics(leftColumn);
+    Optional<ColumnStatistics> rightColumnStatistics =
+        rightStatistics.findColumnStatistics(rightColumn);
+
+    double innerJoinRows =
+        estimateInnerJoin(leftStatistics, leftColumn, rightStatistics, rightColumn);
+
+    if (leftColumnStatistics.isEmpty() || rightColumnStatistics.isEmpty()) {
+      return Math.max(leftStatistics.rowCount(), innerJoinRows);
+    }
+
+    ColumnStatistics leftStats = leftColumnStatistics.get();
+    ColumnStatistics rightStats = rightColumnStatistics.get();
+
+    long leftRowCount = leftStatistics.rowCount();
+
+    if (leftRowCount == 0) {
+      return 0.0;
+    }
+
+    if (leftStats.distinctCount() == 0 || rightStats.distinctCount() == 0) {
+      return leftRowCount;
+    }
+
+    long leftNonNullRows = leftRowCount - leftStats.nullCount();
+
+    double matchingKeyFraction =
+        Math.min(1.0, (double) rightStats.distinctCount() / leftStats.distinctCount());
+
+    double matchedLeftRows = leftNonNullRows * matchingKeyFraction;
+
+    double unmatchedLeftRows = leftRowCount - matchedLeftRows;
+
+    return innerJoinRows + unmatchedLeftRows;
   }
 
   private static void validateSelectivity(double selectivity, String name) {
