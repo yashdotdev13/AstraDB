@@ -19,6 +19,12 @@ import io.astradb.sql.model.RelationalRow;
 import io.astradb.sql.model.SqlPlan;
 import io.astradb.sql.model.SqlSchema;
 import io.astradb.sql.model.SqlTable;
+import io.astradb.sql.planning.estimation.CardinalityEstimator;
+import io.astradb.sql.planning.estimation.CostEstimate;
+import io.astradb.sql.planning.estimation.CostModel;
+import io.astradb.sql.planning.estimation.JoinCostEstimator;
+import io.astradb.sql.statistics.StatisticsProvider;
+import io.astradb.sql.statistics.TableStatistics;
 import io.astradb.transaction.Transaction;
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -43,15 +49,34 @@ public final class PhysicalPlanTranslator {
   private final Transaction<String, RelationalRow> transaction;
   private final SqlSchema schema;
   private final RexExpressionEvaluator expressionEvaluator;
+  private final StatisticsProvider statisticsProvider;
+  private final CardinalityEstimator cardinalityEstimator;
+  private final JoinCostEstimator joinCostEstimator;
+  private final JoinStrategySelector joinStrategySelector;
 
   public PhysicalPlanTranslator(
       TransactionBackedRelationalTableAccess tableAccess,
       Transaction<String, RelationalRow> transaction,
       SqlSchema schema) {
 
+    this(tableAccess, transaction, schema, null);
+  }
+
+  public PhysicalPlanTranslator(
+      TransactionBackedRelationalTableAccess tableAccess,
+      Transaction<String, RelationalRow> transaction,
+      SqlSchema schema,
+      StatisticsProvider statisticsProvider) {
+
     this.tableAccess = Objects.requireNonNull(tableAccess, "Table access must not be null");
     this.transaction = Objects.requireNonNull(transaction, "Transaction must not be null");
     this.schema = Objects.requireNonNull(schema, "Schema must not be null");
+
+    this.statisticsProvider = statisticsProvider;
+    this.cardinalityEstimator = new CardinalityEstimator(statisticsProvider);
+    this.joinCostEstimator = new JoinCostEstimator();
+    this.joinStrategySelector = new JoinStrategySelector(new CostModel());
+
     this.expressionEvaluator = new RexExpressionEvaluator();
   }
 
@@ -371,17 +396,21 @@ public final class PhysicalPlanTranslator {
         JoinKeyIndexes joinKeys = extractEquiJoinKeys(join);
 
         if (joinKeys != null) {
-          List<Function<RelationalRow, Object>> leftExtractors =
-              joinKeys.leftIndexes().stream()
-                  .<Function<RelationalRow, Object>>map(index -> row -> row.getValue(index))
-                  .toList();
+          JoinStrategy strategy = selectJoinStrategy(join, joinKeys);
 
-          List<Function<RelationalRow, Object>> rightExtractors =
-              joinKeys.rightIndexes().stream()
-                  .<Function<RelationalRow, Object>>map(index -> row -> row.getValue(index))
-                  .toList();
+          if (strategy == JoinStrategy.HASH_JOIN) {
+            List<Function<RelationalRow, Object>> leftExtractors =
+                joinKeys.leftIndexes().stream()
+                    .<Function<RelationalRow, Object>>map(index -> row -> row.getValue(index))
+                    .toList();
 
-          return new HashJoinOperator(leftInput, rightInput, leftExtractors, rightExtractors);
+            List<Function<RelationalRow, Object>> rightExtractors =
+                joinKeys.rightIndexes().stream()
+                    .<Function<RelationalRow, Object>>map(index -> row -> row.getValue(index))
+                    .toList();
+
+            return new HashJoinOperator(leftInput, rightInput, leftExtractors, rightExtractors);
+          }
         }
       }
 
@@ -399,6 +428,67 @@ public final class PhysicalPlanTranslator {
       leftInput.close();
       throw exception;
     }
+  }
+
+  private JoinStrategy selectJoinStrategy(Join join, JoinKeyIndexes joinKeys) {
+    // Preserve the existing Hash Join behavior when CBO is unavailable.
+    if (statisticsProvider == null || joinKeys.leftIndexes().size() != 1) {
+      return JoinStrategy.HASH_JOIN;
+    }
+
+    JoinInputStatistics left = findJoinInputStatistics(join.getLeft());
+    JoinInputStatistics right = findJoinInputStatistics(join.getRight());
+
+    // CBO currently supports direct table scans only.
+    if (left == null || right == null) {
+      return JoinStrategy.HASH_JOIN;
+    }
+
+    int leftIndex = joinKeys.leftIndexes().get(0);
+    int rightIndex = joinKeys.rightIndexes().get(0);
+
+    if (leftIndex >= left.table().columns().size()
+        || rightIndex >= right.table().columns().size()) {
+      return JoinStrategy.HASH_JOIN;
+    }
+
+    String leftColumn = left.table().columns().get(leftIndex).name();
+    String rightColumn = right.table().columns().get(rightIndex).name();
+
+    CostEstimate hashJoinEstimate =
+        joinCostEstimator.estimateInnerHashJoin(
+            left.statistics(), leftColumn, right.statistics(), rightColumn, cardinalityEstimator);
+
+    CostEstimate nestedLoopEstimate =
+        joinCostEstimator.estimateInnerNestedLoopJoin(
+            left.statistics(), leftColumn, right.statistics(), rightColumn, cardinalityEstimator);
+
+    return joinStrategySelector.select(hashJoinEstimate, nestedLoopEstimate);
+  }
+
+  private JoinInputStatistics findJoinInputStatistics(RelNode input) {
+    if (!(input instanceof TableScan tableScan)) {
+      return null;
+    }
+
+    List<String> qualifiedName = tableScan.getTable().getQualifiedName();
+
+    if (qualifiedName.isEmpty()) {
+      return null;
+    }
+
+    String tableName = qualifiedName.get(qualifiedName.size() - 1);
+
+    SqlTable table = schema.findTable(tableName).orElse(null);
+
+    if (table == null) {
+      return null;
+    }
+
+    return statisticsProvider
+        .getTableStatistics(table.name())
+        .map(statistics -> new JoinInputStatistics(table, statistics))
+        .orElse(null);
   }
 
   /**
@@ -495,6 +585,9 @@ public final class PhysicalPlanTranslator {
 
     return false;
   }
+
+  /** Stores the table metadata and statistics used for join cost estimation. */
+  private record JoinInputStatistics(SqlTable table, TableStatistics statistics) {}
 
   /** Stores corresponding left and right join-key indexes. */
   private record JoinKeyIndexes(List<Integer> leftIndexes, List<Integer> rightIndexes) {}

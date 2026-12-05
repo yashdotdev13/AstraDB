@@ -1,5 +1,6 @@
 package io.astradb.queryexecutor.plan;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
@@ -15,6 +16,9 @@ import io.astradb.sql.model.SqlPlan;
 import io.astradb.sql.model.SqlSchema;
 import io.astradb.sql.model.SqlTable;
 import io.astradb.sql.planning.SqlPlanner;
+import io.astradb.sql.statistics.ColumnStatistics;
+import io.astradb.sql.statistics.StatisticsProvider;
+import io.astradb.sql.statistics.TableStatistics;
 import io.astradb.storage.mvcc.SnapshotManager;
 import io.astradb.storage.rocksdb.StringKeySerializer;
 import io.astradb.storage.rocksdb.WalBackedRocksDbMvccStore;
@@ -22,7 +26,12 @@ import io.astradb.transaction.Transaction;
 import io.astradb.transaction.TransactionManager;
 import io.astradb.transaction.TransactionState;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Join;
 import org.junit.jupiter.api.AfterEach;
@@ -122,6 +131,74 @@ class JoinPhysicalPlanSelectionTest {
   }
 
   @Test
+  void shouldUseStatisticsWhenSelectingSingleKeyInnerJoinStrategy() {
+    Set<String> queriedTables = new HashSet<>();
+
+    StatisticsProvider statisticsProvider =
+        tableName -> {
+          queriedTables.add(tableName.toUpperCase(Locale.ROOT));
+
+          return switch (tableName.toUpperCase(Locale.ROOT)) {
+            case "USERS" ->
+                Optional.of(new TableStatistics(1_000, Map.of("ID", new ColumnStatistics(100, 0))));
+            case "ORDERS" ->
+                Optional.of(
+                    new TableStatistics(5_000, Map.of("USER_ID", new ColumnStatistics(100, 0))));
+            default -> Optional.empty();
+          };
+        };
+
+    PhysicalOperator operator =
+        translateJoin(
+            """
+                        SELECT u.id
+                        FROM users u
+                        INNER JOIN orders o ON u.id = o.user_id
+                        """,
+            statisticsProvider);
+
+    try {
+      assertInstanceOf(HashJoinOperator.class, operator);
+      assertEquals(Set.of("USERS", "ORDERS"), queriedTables);
+    } finally {
+      operator.close();
+    }
+  }
+
+  @Test
+  void shouldFallbackWhenStatisticsAreMissingForOneTable() {
+    Set<String> queriedTables = new HashSet<>();
+
+    StatisticsProvider statisticsProvider =
+        tableName -> {
+          queriedTables.add(tableName.toUpperCase(Locale.ROOT));
+
+          if ("USERS".equalsIgnoreCase(tableName)) {
+            return Optional.of(
+                new TableStatistics(1_000, Map.of("ID", new ColumnStatistics(100, 0))));
+          }
+
+          return Optional.empty();
+        };
+
+    PhysicalOperator operator =
+        translateJoin(
+            """
+                        SELECT u.id
+                        FROM users u
+                        INNER JOIN orders o ON u.id = o.user_id
+                        """,
+            statisticsProvider);
+
+    try {
+      assertInstanceOf(HashJoinOperator.class, operator);
+      assertEquals(Set.of("USERS", "ORDERS"), queriedTables);
+    } finally {
+      operator.close();
+    }
+  }
+
+  @Test
   void shouldSelectHashJoinForCompositeKeyInnerJoin() {
     PhysicalOperator operator =
         translateJoin(
@@ -181,6 +258,10 @@ class JoinPhysicalPlanSelectionTest {
    * operator without traversing projection operators above it.
    */
   private PhysicalOperator translateJoin(String sql) {
+    return translateJoin(sql, null);
+  }
+
+  private PhysicalOperator translateJoin(String sql, StatisticsProvider statisticsProvider) {
     SqlPlan sqlPlan = sqlPlanner.plan(sql, schema);
 
     RelNode logicalPlan = sqlPlan.logicalPlan().orElseThrow();
@@ -190,7 +271,7 @@ class JoinPhysicalPlanSelectionTest {
     assertNotNull(join, "SQL logical plan must contain a Join node");
 
     PhysicalPlanTranslator translator =
-        new PhysicalPlanTranslator(tableAccess, activeTransaction, schema);
+        new PhysicalPlanTranslator(tableAccess, activeTransaction, schema, statisticsProvider);
 
     return translator.translate(join);
   }

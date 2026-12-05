@@ -6,10 +6,16 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import io.astradb.common.time.HybridTimestampOracle;
 import io.astradb.queryexecutor.exception.QueryExecutionException;
 import io.astradb.queryexecutor.model.SqlExecutionResult;
+import io.astradb.queryexecutor.statistics.StatisticsCatalog;
+import io.astradb.queryexecutor.statistics.StatisticsCollector;
+import io.astradb.queryexecutor.statistics.StatisticsService;
 import io.astradb.queryexecutor.storage.RelationalRowSerializer;
 import io.astradb.queryexecutor.storage.TransactionBackedRelationalTableAccess;
 import io.astradb.sql.model.*;
 import io.astradb.sql.planning.SqlPlanner;
+import io.astradb.sql.statistics.ColumnStatistics;
+import io.astradb.sql.statistics.StatisticsProvider;
+import io.astradb.sql.statistics.TableStatistics;
 import io.astradb.storage.mvcc.SnapshotManager;
 import io.astradb.storage.rocksdb.StringKeySerializer;
 import io.astradb.storage.rocksdb.WalBackedRocksDbMvccStore;
@@ -17,8 +23,7 @@ import io.astradb.transaction.Transaction;
 import io.astradb.transaction.TransactionManager;
 import io.astradb.transaction.TransactionState;
 import java.nio.file.Path;
-import java.util.List;
-import java.util.Set;
+import java.util.*;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -691,5 +696,127 @@ class SqlExecutionCoordinatorTest {
             activeTransaction);
 
     assertEquals(0, result.rows().size());
+  }
+
+  @Test
+  void shouldUseInjectedStatisticsProviderDuringJoinExecution() {
+
+    Set<String> queriedTables = new HashSet<>();
+
+    StatisticsProvider statisticsProvider =
+        tableName -> {
+          queriedTables.add(tableName.toUpperCase(Locale.ROOT));
+
+          return switch (tableName.toUpperCase(Locale.ROOT)) {
+            case "USERS" ->
+                Optional.of(new TableStatistics(1_000, Map.of("ID", new ColumnStatistics(100, 0))));
+
+            case "ORDERS" ->
+                Optional.of(
+                    new TableStatistics(5_000, Map.of("USER_ID", new ColumnStatistics(100, 0))));
+
+            default -> Optional.empty();
+          };
+        };
+
+    SqlExecutionCoordinator statisticsAwareCoordinator =
+        new SqlExecutionCoordinator(sqlPlanner, tableAccess, statisticsProvider);
+
+    // Insert data using the existing coordinator.
+    coordinator.execute(
+        "INSERT INTO users (id, name) VALUES (1, 'Alice'), (2, 'Bob')", schema, activeTransaction);
+
+    coordinator.execute(
+        "INSERT INTO orders (order_id, user_id, amount) VALUES (101, 1, 500)",
+        schema,
+        activeTransaction);
+
+    // Execute JOIN using the statistics-aware coordinator.
+    SqlExecutionResult result =
+        statisticsAwareCoordinator.execute(
+            """
+                        SELECT u.id, u.name, o.order_id
+                        FROM users u
+                        INNER JOIN orders o ON u.id = o.user_id
+                        """,
+            schema,
+            activeTransaction);
+
+    assertEquals(1, result.rows().size());
+    assertEquals(1, result.rows().get(0).getValue(0));
+    assertEquals("Alice", result.rows().get(0).getValue(1));
+    assertEquals(101, result.rows().get(0).getValue(2));
+
+    // Verify that the coordinator's physical planner requested both table statistics.
+    assertEquals(Set.of("USERS", "ORDERS"), queriedTables);
+  }
+
+  @Test
+  void shouldExecuteJoinUsingStatisticsCollectedFromCommittedData() {
+
+    // 1. Insert users and orders using the active transaction.
+    coordinator.execute(
+        "INSERT INTO users (id, name) VALUES " + "(1, 'Alice'), (2, 'Bob')",
+        schema,
+        activeTransaction);
+
+    coordinator.execute(
+        "INSERT INTO orders (order_id, user_id, amount) VALUES "
+            + "(101, 1, 500), (102, 1, 700), (103, 2, 300)",
+        schema,
+        activeTransaction);
+
+    // 2. Commit the inserted data.
+    transactionManager.commit(activeTransaction.getId());
+    activeTransaction = null;
+
+    // 3. Start a fresh transaction to read committed data.
+    activeTransaction = transactionManager.begin();
+
+    // 4. Create the statistics infrastructure.
+    StatisticsCatalog catalog = new StatisticsCatalog();
+
+    StatisticsCollector collector = new StatisticsCollector(tableAccess);
+
+    StatisticsService statisticsService = new StatisticsService(collector, catalog);
+
+    // 5. Analyze both tables using the committed snapshot.
+    TableStatistics usersStatistics = statisticsService.analyzeTable(usersTable, activeTransaction);
+
+    TableStatistics ordersStatistics =
+        statisticsService.analyzeTable(ordersTable, activeTransaction);
+
+    // 6. Verify collected statistics.
+    assertEquals(2, usersStatistics.rowCount());
+    assertEquals(3, ordersStatistics.rowCount());
+
+    assertEquals(2, usersStatistics.findColumnStatistics("id").orElseThrow().distinctCount());
+
+    assertEquals(2, ordersStatistics.findColumnStatistics("user_id").orElseThrow().distinctCount());
+
+    // 7. Inject the same catalog into the SQL execution coordinator.
+    SqlExecutionCoordinator statisticsAwareCoordinator =
+        new SqlExecutionCoordinator(sqlPlanner, tableAccess, catalog);
+
+    // 8. Execute JOIN using the collected statistics.
+    SqlExecutionResult result =
+        statisticsAwareCoordinator.execute(
+            """
+                        SELECT u.id, u.name, o.order_id
+                        FROM users u
+                        INNER JOIN orders o ON u.id = o.user_id
+                        """,
+            schema,
+            activeTransaction);
+
+    // 9. Verify actual query results.
+    assertEquals(3, result.rows().size());
+
+    Set<String> actualRows =
+        result.rows().stream()
+            .map(row -> row.getValue(0) + "|" + row.getValue(1) + "|" + row.getValue(2))
+            .collect(Collectors.toSet());
+
+    assertEquals(Set.of("1|Alice|101", "1|Alice|102", "2|Bob|103"), actualRows);
   }
 }

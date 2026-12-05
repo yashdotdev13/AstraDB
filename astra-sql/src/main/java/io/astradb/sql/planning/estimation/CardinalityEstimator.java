@@ -1,10 +1,12 @@
 package io.astradb.sql.planning.estimation;
 
 import io.astradb.sql.statistics.ColumnStatistics;
+import io.astradb.sql.statistics.StatisticsProvider;
 import io.astradb.sql.statistics.TableStatistics;
 import java.math.BigDecimal;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalDouble;
 
 /**
  * Estimates the number of rows produced by basic filter predicates and joins.
@@ -17,19 +19,33 @@ public final class CardinalityEstimator {
   private final double defaultEqualitySelectivity;
   private final double defaultNullSelectivity;
   private final double defaultJoinSelectivity;
+  private final StatisticsProvider statisticsProvider;
 
   public CardinalityEstimator() {
-    this(0.1, 0.1, 0.1);
+    this(0.1, 0.1, 0.1, null);
   }
 
   public CardinalityEstimator(double defaultEqualitySelectivity, double defaultNullSelectivity) {
-    this(defaultEqualitySelectivity, defaultNullSelectivity, 0.1);
+    this(defaultEqualitySelectivity, defaultNullSelectivity, 0.1, null);
   }
 
   public CardinalityEstimator(
       double defaultEqualitySelectivity,
       double defaultNullSelectivity,
       double defaultJoinSelectivity) {
+
+    this(defaultEqualitySelectivity, defaultNullSelectivity, defaultJoinSelectivity, null);
+  }
+
+  public CardinalityEstimator(StatisticsProvider statisticsProvider) {
+    this(0.1, 0.1, 0.1, statisticsProvider);
+  }
+
+  public CardinalityEstimator(
+      double defaultEqualitySelectivity,
+      double defaultNullSelectivity,
+      double defaultJoinSelectivity,
+      StatisticsProvider statisticsProvider) {
 
     validateSelectivity(defaultEqualitySelectivity, "Equality selectivity");
     validateSelectivity(defaultNullSelectivity, "Null selectivity");
@@ -38,6 +54,7 @@ public final class CardinalityEstimator {
     this.defaultEqualitySelectivity = defaultEqualitySelectivity;
     this.defaultNullSelectivity = defaultNullSelectivity;
     this.defaultJoinSelectivity = defaultJoinSelectivity;
+    this.statisticsProvider = statisticsProvider;
   }
 
   /**
@@ -548,6 +565,50 @@ public final class CardinalityEstimator {
     double unmatchedLeftRows = leftRowCount - matchedLeftRows;
 
     return innerJoinRows + unmatchedLeftRows;
+  }
+
+  /**
+   * Estimates an equality filter using statistics retrieved from the configured provider.
+   *
+   * @param tableName table name
+   * @param columnName column name
+   * @return estimated rows, or empty when table statistics are unavailable
+   */
+  public OptionalDouble estimateEqualityFilter(String tableName, String columnName) {
+
+    Objects.requireNonNull(tableName, "Table name must not be null");
+    Objects.requireNonNull(columnName, "Column name must not be null");
+
+    if (statisticsProvider == null) {
+      return OptionalDouble.empty();
+    }
+
+    return statisticsProvider
+        .getTableStatistics(tableName)
+        .map(statistics -> OptionalDouble.of(estimateEqualityFilter(statistics, columnName)))
+        .orElseGet(OptionalDouble::empty);
+  }
+
+  /**
+   * Estimates an IS NULL filter using statistics retrieved from the configured provider.
+   *
+   * @param tableName table name
+   * @param columnName column name
+   * @return estimated rows, or empty when table statistics are unavailable
+   */
+  public OptionalDouble estimateIsNullFilter(String tableName, String columnName) {
+
+    Objects.requireNonNull(tableName, "Table name must not be null");
+    Objects.requireNonNull(columnName, "Column name must not be null");
+
+    if (statisticsProvider == null) {
+      return OptionalDouble.empty();
+    }
+
+    return statisticsProvider
+        .getTableStatistics(tableName)
+        .map(statistics -> OptionalDouble.of(estimateIsNullFilter(statistics, columnName)))
+        .orElseGet(OptionalDouble::empty);
   }
 
   private static void validateSelectivity(double selectivity, String name) {
