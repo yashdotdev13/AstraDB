@@ -1,11 +1,12 @@
 package io.astradb.sql.planning.estimation;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.*;
 
 import io.astradb.sql.statistics.ColumnStatistics;
+import io.astradb.sql.statistics.StatisticsProvider;
 import io.astradb.sql.statistics.TableStatistics;
 import java.util.Map;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 class CardinalityEstimatorTest {
@@ -85,7 +86,8 @@ class CardinalityEstimatorTest {
   @Test
   void shouldRejectNullTableStatistics() {
     assertThrows(
-        NullPointerException.class, () -> estimator.estimateEqualityFilter(null, "department"));
+        NullPointerException.class,
+        () -> estimator.estimateEqualityFilter((TableStatistics) null, "department"));
   }
 
   @Test
@@ -94,5 +96,44 @@ class CardinalityEstimatorTest {
 
     assertThrows(
         NullPointerException.class, () -> estimator.estimateEqualityFilter(statistics, null));
+  }
+
+  @Test
+  void shouldEstimateEqualityFilterUsingStatisticsProvider() {
+    TableStatistics statistics =
+        new TableStatistics(1_000, Map.of("department", new ColumnStatistics(10, 0)));
+
+    StatisticsProvider provider = tableName -> Optional.of(statistics);
+    CardinalityEstimator providerEstimator = new CardinalityEstimator(provider);
+
+    assertEquals(
+        100.0, providerEstimator.estimateEqualityFilter("employees", "department").orElseThrow());
+  }
+
+  @Test
+  void shouldEstimateIsNullFilterUsingStatisticsProvider() {
+    TableStatistics statistics =
+        new TableStatistics(1_000, Map.of("department", new ColumnStatistics(10, 75)));
+
+    StatisticsProvider provider = tableName -> Optional.of(statistics);
+    CardinalityEstimator providerEstimator = new CardinalityEstimator(provider);
+
+    assertEquals(
+        75.0, providerEstimator.estimateIsNullFilter("employees", "department").orElseThrow());
+  }
+
+  @Test
+  void shouldReturnEmptyWhenTableStatisticsAreUnavailable() {
+    StatisticsProvider provider = tableName -> Optional.empty();
+    CardinalityEstimator providerEstimator = new CardinalityEstimator(provider);
+
+    assertTrue(providerEstimator.estimateEqualityFilter("employees", "department").isEmpty());
+    assertTrue(providerEstimator.estimateIsNullFilter("employees", "department").isEmpty());
+  }
+
+  @Test
+  void shouldReturnEmptyWhenStatisticsProviderIsNotConfigured() {
+    assertTrue(estimator.estimateEqualityFilter("employees", "department").isEmpty());
+    assertTrue(estimator.estimateIsNullFilter("employees", "department").isEmpty());
   }
 }
