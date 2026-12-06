@@ -34,3 +34,13 @@ build/
 
 # AstraDB runtime data
 /astra-node/data/
+
+# Generated documentation
+site/
+
+# Documentation virtual environment
+.venv-docs/
+
+# Python cache
+__pycache__/
+*.pyc
