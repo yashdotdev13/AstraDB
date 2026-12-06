@@ -74,13 +74,14 @@ The full documentation index is available at
 **[docs/README.md](docs/README.md)**.
 
 Key topics:
-
+-   [Quick Start](docs/getting-started/quick-start.md)
 -   [Getting Started](docs/getting-started/prerequisites.md)
 -   [Architecture](docs/architecture/overview.md)
 -   [Storage Engine](docs/storage/storage-engine.md)
 -   [Write-Ahead Log](docs/storage/write-ahead-log.md)
 -   [Transactions and MVCC](docs/transactions/transaction-lifecycle.md)
 -   [SQL Processing](docs/sql/sql-processing.md)
+-   [SQL API](docs/sql/sql-api.md)
 -   [Logical Planning](docs/sql/logical-planning.md)
 -   [Physical Execution](docs/sql/physical-execution.md)
 -   [Query Optimization](docs/query-optimization/overview.md)
