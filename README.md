@@ -1,8 +1,29 @@
-&#x20;\<div align="center">   \<img src="docs/assets/astradb-banner.png" alt="AstraDB Logo" width="850"/>
+<div align="center">
+  <img src="docs/assets/astradb-banner.png" alt="AstraDB Logo" width="850"/>
 
-&#x20; \<p>     \<a href="[https://openjdk.org/](https://openjdk.org/)">\<img src="[https://img.shields.io/badge/Java-21-orange?logo=openjdk&logoColor=white](https://img.shields.io/badge/Java-21-orange?logo=openjdk\&logoColor=white)" alt="Java 21"/>\</a>     \<a href="[https://maven.apache.org/](https://maven.apache.org/)">\<img src="[https://img.shields.io/badge/Build-Maven-C71A36?logo=apachemaven&logoColor=white](https://img.shields.io/badge/Build-Maven-C71A36?logo=apachemaven\&logoColor=white)" alt="Maven"/>\</a>     \<a href="[https://calcite.apache.org/](https://calcite.apache.org/)">\<img src="[https://img.shields.io/badge/SQL_Planning-Apache_Calcite-2E6E9E](https://img.shields.io/badge/SQL_Planning-Apache_Calcite-2E6E9E)" alt="Apache Calcite"/>\</a>     \<a href="[https://rocksdb.org/](https://rocksdb.org/)">\<img src="[https://img.shields.io/badge/Storage-RocksDB-4B6F9C](https://img.shields.io/badge/Storage-RocksDB-4B6F9C)" alt="RocksDB"/>\</a>     \<a href="[https://github.com/yashdotdev13/AstraDB/releases](https://github.com/yashdotdev13/AstraDB/releases)">\<img src="[https://img.shields.io/badge/Release-v0.1.0--alpha.1-blue](https://img.shields.io/badge/Release-v0.1.0--alpha.1-blue)" alt="Latest Release"/>\</a>     \<img src="[https://img.shields.io/badge/Project-In_Development-yellow](https://img.shields.io/badge/Project-In_Development-yellow)" alt="Project Status"/>   \</p>
+  <p>
+    <a href="https://openjdk.org/">
+      <img src="https://img.shields.io/badge/Java-21-orange?logo=openjdk&logoColor=white" alt="Java 21"/>
+    </a>
+    <a href="https://maven.apache.org/">
+      <img src="https://img.shields.io/badge/Build-Maven-C71A36?logo=apachemaven&logoColor=white" alt="Maven"/>
+    </a>
+    <a href="https://calcite.apache.org/">
+      <img src="https://img.shields.io/badge/SQL_Planning-Apache_Calcite-2E6E9E" alt="Apache Calcite"/>
+    </a>
+    <a href="https://rocksdb.org/">
+      <img src="https://img.shields.io/badge/Storage-RocksDB-4B6F9C" alt="RocksDB"/>
+    </a>
+    <a href="https://github.com/yashdotdev13/AstraDB/releases">
+      <img src="https://img.shields.io/badge/Release-v0.1.0--alpha.1-blue" alt="Latest Release"/>
+    </a>
+    <img src="https://img.shields.io/badge/Project-In_Development-yellow" alt="Project Status"/>
+  </p>
 
-&#x20; \<p>     \<strong>A Java-based SQL database engine featuring persistent MVCC storage, SQL query planning and execution, query optimization, and Raft consensus development.\</strong>   \</p> \</div>
+  <p>
+    <strong>A Java-based SQL database engine featuring persistent MVCC storage, SQL query planning and execution, query optimization, and Raft consensus development.</strong>
+  </p>
+</div>
 
 ---
 
