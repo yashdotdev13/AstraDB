@@ -1,7 +1,6 @@
+﻿# AstraDB
 
 ![AstraDB](docs/assets/astradb-banner.png)
-
-<p align="center">
 
 [![Java 21](https://img.shields.io/badge/Java-21-orange?logo=openjdk&logoColor=white)](https://openjdk.org/)
 [![Maven](https://img.shields.io/badge/Build-Maven-C71A36?logo=apachemaven&logoColor=white)](https://maven.apache.org/)
@@ -10,14 +9,11 @@
 [![Release](https://img.shields.io/badge/Release-v0.1.0--alpha.1-blue)](https://github.com/yashdotdev13/AstraDB/releases)
 ![Project Status](https://img.shields.io/badge/Project-In_Development-yellow)
 
-</p>
-
 **A Java-based SQL database engine featuring persistent MVCC storage, SQL query planning and execution, query optimization, and Raft consensus development.**
 
 AstraDB is an evolving database project bringing together SQL processing, query execution, transactional storage, and distributed coordination. It is under active development, with individual components at different levels of implementation and integration.
 
 ---
-
 ## Overview
 
 AstraDB is an evolving database project built in Java. It brings together database components for SQL processing, query execution, transactional storage, and distributed coordination.
@@ -28,13 +24,13 @@ AstraDB is under active development, and individual components have different le
 
 ## Core Components
 
-- **SQL Engine** — SQL parsing, validation, relational planning, and logical optimization using Apache Calcite.
-- **Query Executor** — Physical relational operators, including scan, filter, projection, aggregation, sorting, and join execution.
-- **Storage Engine** — Persistent storage backed by RocksDB, with write-ahead logging and MVCC-oriented version management.
-- **Transaction Manager** — Transaction lifecycle, snapshot visibility, commit, and rollback coordination.
-- **Query Optimization** — Table and column statistics, cardinality estimation, a CPU/memory cost model, and join strategy selection.
-- **Raft Consensus** — Consensus primitives for leader election, log replication, commit tracking, and snapshots.
-- **Cluster and Metadata** — Module foundations for cluster management and database metadata; complete cluster management and sharding remain areas of ongoing development.
+- **SQL Engine** â€” SQL parsing, validation, relational planning, and logical optimization using Apache Calcite.
+- **Query Executor** â€” Physical relational operators, including scan, filter, projection, aggregation, sorting, and join execution.
+- **Storage Engine** â€” Persistent storage backed by RocksDB, with write-ahead logging and MVCC-oriented version management.
+- **Transaction Manager** â€” Transaction lifecycle, snapshot visibility, commit, and rollback coordination.
+- **Query Optimization** â€” Table and column statistics, cardinality estimation, a CPU/memory cost model, and join strategy selection.
+- **Raft Consensus** â€” Consensus primitives for leader election, log replication, commit tracking, and snapshots.
+- **Cluster and Metadata** â€” Module foundations for cluster management and database metadata; complete cluster management and sharding remain areas of ongoing development.
 
 ## Architecture
 
@@ -236,3 +232,4 @@ AstraDB is licensed under the [Apache License 2.0](LICENSE).
 &#x20; \<p>\<strong>Building AstraDB, one database component at a time.\</strong>\</p>
 &#x20; \<p>Made with Java and a passion for database engineering.\</p>
 \</div>
+
