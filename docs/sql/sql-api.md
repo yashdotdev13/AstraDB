@@ -238,7 +238,16 @@ To verify persistence:
 The SQL persistence path is currently single-node and is not integrated
 with Raft replication.
 
-## 9. Related documentation
+## 9. Runnable SQL examples
+
+Runnable CRUD examples are available in [basic-crud.sql](../../examples/sql/basic-crud.sql).
+
+The file demonstrates multi-row INSERT, SELECT, filtering, UPDATE, and DELETE.
+
+Execute each SQL statement separately using the POST /api/v1/sql/execute endpoint.
+The endpoint accepts one SQL statement per request; do not submit the entire file as one request.
+
+## 10. Related documentation
 
 -   [Quick Start](../getting-started/quick-start.md) --- build and start
     AstraDB, execute SQL, and verify persistence.

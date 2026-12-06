@@ -81,6 +81,8 @@ and execution flow
 [SQL API](sql/sql-api.md)                       REST endpoint, request/response formats,
                                                 SQL examples, and runtime limitations
 
+[CRUD SQL Examples](../examples/sql/basic-crud.sql)  Runnable INSERT, SELECT,
+                                                    UPDATE, and DELETE examples
 [Logical                                Calcite relational plans and
 Planning](sql/logical-planning.md)      logical optimization
 
