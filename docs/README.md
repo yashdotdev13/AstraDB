@@ -17,6 +17,8 @@ a documented design is not necessarily a shipped capability.
   ----------------------------------------------------------------------------------------
 Document                                             Description
   ---------------------------------------------------- -----------------------------------
+[Quick Start](getting-started/quick-start.md)  Clone, build, start AstraDB, execute SQL, and verify
+                                                   persistence
 [Prerequisites](getting-started/prerequisites.md)    Required tools and environment
 setup
 
@@ -75,6 +77,9 @@ Document                                Description
   --------------------------------------- -----------------------------------
 [SQL Processing](sql/sql-processing.md) SQL parsing, validation, planning,
 and execution flow
+
+[SQL API](sql/sql-api.md)                       REST endpoint, request/response formats,
+                                                SQL examples, and runtime limitations
 
 [Logical                                Calcite relational plans and
 Planning](sql/logical-planning.md)      logical optimization
