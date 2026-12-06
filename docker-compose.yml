@@ -1,0 +1,15 @@
+services:
+  astradb:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: astradb:0.1.0-alpha.1
+    container_name: astradb
+    ports:
+      - "8081:8081"
+    volumes:
+      - astradb-data:/var/lib/astradb
+    restart: unless-stopped
+
+volumes:
+  astradb-data:
