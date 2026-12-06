@@ -1,2 +1,14 @@
-/mvnw text eol=lf
-*.cmd text eol=crlf
+
+# Normalize text files to LF in the repository
+* text=auto
+
+# Java source must use LF for consistent Spotless checks
+*.java text eol=lf
+
+# Build and configuration files
+*.xml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf
+mvnw text eol=lf
+Dockerfile text eol=lf
