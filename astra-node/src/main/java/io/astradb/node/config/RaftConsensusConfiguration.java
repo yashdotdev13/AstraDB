@@ -10,11 +10,14 @@ import io.astradb.raft.election.RaftHeartbeatManager;
 import io.astradb.raft.election.RaftPeerClient;
 import io.astradb.raft.log.RocksDbRaftLogStore;
 import io.astradb.raft.rpc.AppendEntriesHandler;
+import io.astradb.raft.rpc.InstallSnapshotHandler;
 import io.astradb.raft.rpc.RequestVoteHandler;
 import io.astradb.raft.snapshot.RocksDbRaftSnapshotStore;
 import io.astradb.raft.state.RaftCommitIndex;
 import io.astradb.raft.state.RaftNodeState;
 import io.astradb.raft.state.RaftRole;
+import io.astradb.raft.state.RaftStateMachine;
+import io.astradb.raft.state.RaftStateMachineApplier;
 import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.Arrays;
@@ -173,5 +176,48 @@ public class RaftConsensusConfiguration {
 
     return new AppendEntriesHandler(
         raftNodeState, raftLogStore, raftElectionCoordinator, raftCommitIndex);
+  }
+
+  @Bean
+  public RaftStateMachine raftStateMachine() {
+    return new RaftStateMachine() {
+
+      @Override
+      public void apply(long index, byte[] command) {
+        throw new UnsupportedOperationException(
+            "Raft command application is not integrated with the SQL state machine yet");
+      }
+
+      @Override
+      public void restore(byte[] snapshotData) {
+        throw new UnsupportedOperationException(
+            "Raft snapshot restoration is not integrated with the SQL state machine yet");
+      }
+    };
+  }
+
+  @Bean
+  public RaftStateMachineApplier raftStateMachineApplier(
+      RocksDbRaftLogStore raftLogStore,
+      RaftCommitIndex raftCommitIndex,
+      RaftStateMachine raftStateMachine) {
+
+    return new RaftStateMachineApplier(raftLogStore, raftCommitIndex, raftStateMachine);
+  }
+
+  @Bean
+  public InstallSnapshotHandler installSnapshotHandler(
+      RaftNodeState raftNodeState,
+      RocksDbRaftLogStore raftLogStore,
+      RocksDbRaftSnapshotStore raftSnapshotStore,
+      RaftElectionCoordinator raftElectionCoordinator,
+      RaftStateMachineApplier raftStateMachineApplier) {
+
+    return new InstallSnapshotHandler(
+        raftNodeState,
+        raftLogStore,
+        raftSnapshotStore,
+        raftElectionCoordinator,
+        raftStateMachineApplier);
   }
 }
