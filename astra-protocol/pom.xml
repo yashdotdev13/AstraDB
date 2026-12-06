@@ -5,7 +5,7 @@
     <parent>
         <groupId>io.astradb</groupId>
         <artifactId>astra-db-parent</artifactId>
-        <version>0.1.0-SNAPSHOT</version>
+        <version>0.1.0-alpha.1</version>
     </parent>
     <artifactId>astra-protocol</artifactId>
     <name>AstraDB Protocol</name>
