@@ -21,7 +21,7 @@ RUN mkdir -p /var/lib/astradb/sql-db \
     && chown -R astradb:astradb /var/lib/astradb /app
 
 # Copy executable Spring Boot JAR
-COPY --from=builder /workspace/astra-node/target/astra-node-0.1.0-alpha.1.jar /app/astradb.jar
+COPY --from=builder /workspace/astra-node/target/astra-node-*.jar /app/astradb.jar
 
 # Application configuration
 ENV SERVER_PORT=8081 \
