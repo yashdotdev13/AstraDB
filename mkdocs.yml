@@ -1,0 +1,77 @@
+﻿site_name: AstraDB Documentation
+site_description: Architecture, SQL engine, storage, transactions, and distributed systems documentation for AstraDB.
+site_url: https://yashdotdev13.github.io/AstraDB/
+repo_url: https://github.com/yashdotdev13/AstraDB
+repo_name: yashdotdev13/AstraDB
+
+theme:
+  name: material
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+  palette:
+    - scheme: slate
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+    - scheme: default
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - tables
+  - md_in_html
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Quick Start: getting-started/quick-start.md
+      - Prerequisites: getting-started/prerequisites.md
+      - Build and Test: getting-started/build-and-test.md
+      - Local Development: getting-started/local-development.md
+  - Architecture:
+      - Overview: architecture/overview.md
+      - Module Structure: architecture/module-structure.md
+      - Data Flow: architecture/data-flow.md
+  - Storage:
+      - Storage Engine: storage/storage-engine.md
+      - Write-Ahead Log: storage/write-ahead-log.md
+  - Transactions:
+      - Transaction Lifecycle: transactions/transaction-lifecycle.md
+      - MVCC: transactions/mvcc.md
+  - SQL Engine:
+      - SQL Processing: sql/sql-processing.md
+      - SQL API: sql/sql-api.md
+      - Logical Planning: sql/logical-planning.md
+      - Physical Execution: sql/physical-execution.md
+      - CRUD Examples: https://github.com/yashdotdev13/AstraDB/blob/main/examples/sql/basic-crud.sql
+  - Query Optimization:
+      - Overview: query-optimization/overview.md
+      - Statistics: query-optimization/statistics.md
+      - Cardinality Estimation: query-optimization/cardinality-estimation.md
+      - Cost Model: query-optimization/cost-model.md
+  - Distributed Systems:
+      - Raft Consensus: distributed/raft-consensus.md
+      - Replication: distributed/replication.md
+      - Sharding: distributed/sharding.md
+  - Benchmarks:
+      - JOIN Benchmarks: benchmarks/join-benchmarks.md
+  - Development:
+      - Roadmap: development/roadmap.md
+
