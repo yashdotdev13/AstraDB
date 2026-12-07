@@ -4,6 +4,9 @@ site_url: https://yashdotdev13.github.io/AstraDB/
 repo_url: https://github.com/yashdotdev13/AstraDB
 repo_name: yashdotdev13/AstraDB
 
+exclude_docs: |
+  README.md
+
 theme:
   name: material
   features:

@@ -180,4 +180,4 @@ The current runtime provides a predefined `users` table:
 - SQL execution is not yet integrated with Raft replication.
 - Cluster management and sharding are still under development.
 
-For more information about the architecture and implementation, see the [project documentation](../README.md).
+For more information about the architecture and implementation, see the [project documentation](../index.md).
