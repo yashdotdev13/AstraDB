@@ -1,0 +1,79 @@
+name: AstraDB Docker CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feature/**"
+      - "feat/**"
+      - "fix/**"
+
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: astradb-docker-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker-build-and-test:
+    name: Build and Validate Docker Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            --tag astradb:ci \
+            --file Dockerfile \
+            .
+
+      - name: Start AstraDB container
+        run: |
+          docker run -d \
+            --name astradb-ci \
+            -p 8081:8081 \
+            astradb:ci
+
+      - name: Wait for AstraDB health endpoint
+        run: |
+          echo "Waiting for AstraDB to become healthy..."
+
+          for i in $(seq 1 60); do
+            if response=$(curl -fsS http://localhost:8081/actuator/health); then
+              echo "$response"
+
+              if echo "$response" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"UP"'; then
+                echo "AstraDB is healthy!"
+                exit 0
+              fi
+            fi
+
+            echo "Attempt $i/60: AstraDB is not ready yet."
+            sleep 5
+          done
+
+          echo "AstraDB failed to become healthy."
+          exit 1
+
+      - name: Verify container is running
+        run: |
+          test "$(docker inspect -f '{{.State.Running}}' astradb-ci)" = "true"
+
+      - name: Collect container logs
+        if: failure()
+        run: docker logs astradb-ci || true
+
+      - name: Stop and remove container
+        if: always()
+        run: docker rm -f astradb-ci || true
