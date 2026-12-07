@@ -44,3 +44,7 @@ site/
 # Python cache
 __pycache__/
 *.pyc
+
+# AstraDB runtime data
+/astra-node/data/
+/data/

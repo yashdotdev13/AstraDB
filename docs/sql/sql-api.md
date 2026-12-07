@@ -240,7 +240,7 @@ with Raft replication.
 
 ## 9. Runnable SQL examples
 
-Runnable CRUD examples are available in [basic-crud.sql](../../examples/sql/basic-crud.sql).
+Runnable CRUD examples are available in [basic-crud.sql](https://github.com/yashdotdev13/AstraDB/blob/main/examples/sql/basic-crud.sql).
 
 The file demonstrates multi-row INSERT, SELECT, filtering, UPDATE, and DELETE.
 
