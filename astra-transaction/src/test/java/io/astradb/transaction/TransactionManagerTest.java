@@ -1,6 +1,7 @@
 package io.astradb.transaction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -661,5 +662,95 @@ class TransactionManagerTest {
     } finally {
       executor.shutdownNow();
     }
+  }
+
+  @Test
+  void shouldProvideRepeatableReadsWithinTransaction() throws Exception {
+    store.put("key", "original-value", timestampOracle.now());
+
+    Transaction<String, String> first = transactionManager.begin();
+
+    assertEquals("original-value", first.get("key").orElseThrow());
+
+    Transaction<String, String> second = transactionManager.begin();
+    second.put("key", "updated-value");
+    transactionManager.commit(second.getId());
+
+    assertEquals("original-value", first.get("key").orElseThrow());
+
+    transactionManager.rollback(first.getId());
+  }
+
+  @Test
+  void shouldNotSeeNewlyInsertedKeysInRepeatedScan() throws Exception {
+    store.put("key-1", "value-1", timestampOracle.now());
+
+    Transaction<String, String> first = transactionManager.begin();
+
+    assertEquals(1, first.scan().size());
+    assertFalse(first.scan().containsKey("key-2"));
+
+    Transaction<String, String> second = transactionManager.begin();
+    second.put("key-2", "value-2");
+    transactionManager.commit(second.getId());
+
+    Map<String, String> firstScanAfterCommit = first.scan();
+
+    assertEquals(1, firstScanAfterCommit.size());
+    assertTrue(firstScanAfterCommit.containsKey("key-1"));
+    assertFalse(firstScanAfterCommit.containsKey("key-2"));
+
+    transactionManager.rollback(first.getId());
+  }
+
+  @Test
+  void shouldPreserveSnapshotVisibilityAfterUpdateAndDelete() throws Exception {
+    store.put("key", "original-value", timestampOracle.now());
+
+    Transaction<String, String> first = transactionManager.begin();
+
+    assertEquals("original-value", first.get("key").orElseThrow());
+
+    Transaction<String, String> second = transactionManager.begin();
+    second.put("key", "updated-value");
+    transactionManager.commit(second.getId());
+
+    Transaction<String, String> third = transactionManager.begin();
+    third.delete("key");
+    transactionManager.commit(third.getId());
+
+    // The original transaction must still see its original snapshot.
+    assertEquals("original-value", first.get("key").orElseThrow());
+
+    // A new transaction must see the deletion.
+    Transaction<String, String> fourth = transactionManager.begin();
+    assertTrue(fourth.get("key").isEmpty());
+
+    transactionManager.rollback(first.getId());
+    transactionManager.rollback(fourth.getId());
+  }
+
+  @Test
+  void shouldAllowWriteSkewAcrossDifferentKeys() throws Exception {
+    store.put("doctor-A", "ON", timestampOracle.now());
+    store.put("doctor-B", "ON", timestampOracle.now());
+
+    Transaction<String, String> first = transactionManager.begin();
+    Transaction<String, String> second = transactionManager.begin();
+
+    assertEquals("ON", first.get("doctor-A").orElseThrow());
+    assertEquals("ON", first.get("doctor-B").orElseThrow());
+
+    assertEquals("ON", second.get("doctor-A").orElseThrow());
+    assertEquals("ON", second.get("doctor-B").orElseThrow());
+
+    first.put("doctor-A", "OFF");
+    second.put("doctor-B", "OFF");
+
+    transactionManager.commit(first.getId());
+    transactionManager.commit(second.getId());
+
+    assertEquals("OFF", store.get("doctor-A", timestampOracle.now()).orElseThrow());
+    assertEquals("OFF", store.get("doctor-B", timestampOracle.now()).orElseThrow());
   }
 }
