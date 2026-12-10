@@ -187,6 +187,57 @@ public final class WalBackedRocksDbMvccStore<K, V> implements AutoCloseable {
   }
 
   /**
+   * Validates transaction write conflicts and atomically applies the mutations.
+   *
+   * <p>A conflict occurs when a key's latest committed version is newer than the transaction's read
+   * timestamp. Validation happens before WAL append.
+   *
+   * @param operations mutations to apply
+   * @param readTimestamp transaction snapshot timestamp
+   * @param commitTimestamp transaction commit timestamp
+   * @throws RocksDBException if reading the current version fails
+   * @throws IOException if WAL writing fails
+   * @throws WriteConflictException if a key was modified after the snapshot
+   */
+  public synchronized void applyBatch(
+      List<BatchOperation<K, V>> operations,
+      HybridTimestamp readTimestamp,
+      HybridTimestamp commitTimestamp)
+      throws RocksDBException, IOException {
+
+    Objects.requireNonNull(operations, "Operations must not be null");
+    Objects.requireNonNull(readTimestamp, "Read timestamp must not be null");
+    Objects.requireNonNull(commitTimestamp, "Commit timestamp must not be null");
+
+    if (operations.isEmpty()) {
+      throw new IllegalArgumentException("Batch must contain at least one operation");
+    }
+
+    for (BatchOperation<K, V> operation : operations) {
+      Objects.requireNonNull(operation, "Batch operation must not be null");
+
+      K key = Objects.requireNonNull(operation.getKey(), "Batch key must not be null");
+
+      VersionChain<V> chain = store.readVersionChainForKey(key);
+
+      if (!chain.isEmpty()) {
+        VersionedValue<V> latestVersion = chain.getVersions().get(0);
+
+        if (latestVersion.getTimestamp().compareTo(readTimestamp) > 0) {
+          throw new WriteConflictException(
+              "Write conflict detected for key: "
+                  + key
+                  + ". Latest version timestamp: "
+                  + latestVersion.getTimestamp()
+                  + ", transaction read timestamp: "
+                  + readTimestamp);
+        }
+      }
+    }
+    applyBatch(operations, commitTimestamp);
+  }
+
+  /**
    * Atomically applies multiple mutations using one WAL transaction and one RocksDB WriteBatch.
    *
    * @param operations mutations to apply

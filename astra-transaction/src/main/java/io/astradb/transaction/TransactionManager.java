@@ -7,6 +7,7 @@ import io.astradb.storage.mvcc.SnapshotManager;
 import io.astradb.storage.mvcc.TransactionId;
 import io.astradb.storage.rocksdb.BatchOperation;
 import io.astradb.storage.rocksdb.WalBackedRocksDbMvccStore;
+import io.astradb.storage.rocksdb.WriteConflictException;
 import io.astradb.transaction.mutation.PendingMutation;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -140,7 +141,13 @@ public final class TransactionManager<K, V> {
       }
 
       try {
-        store.applyBatch(operations, commitTimestamp);
+        store.applyBatch(operations, transaction.getReadTimestamp(), commitTimestamp);
+      } catch (WriteConflictException exception) {
+        transaction.markAborted();
+        complete(transactionId);
+
+        throw new TransactionException(
+            "Transaction aborted due to write conflict: " + transactionId, exception);
       } catch (RocksDBException | IOException | RuntimeException exception) {
         transaction.markInDoubt();
 
