@@ -259,4 +259,60 @@ class WalBackedRocksDbMvccStoreTests {
       assertEquals("recovered-after-crash", reopenedStore.get(KEY, commitTimestamp).orElseThrow());
     }
   }
+
+  @Test
+  void shouldRecoverOnlyCommittedTransactionsFromMixedWal() throws Exception {
+
+    Path walPath = tempDir.resolve("store.wal");
+    Path databasePath = tempDir.resolve("rocksdb");
+
+    TransactionId committedId = TransactionId.generate();
+    TransactionId abortedId = TransactionId.generate();
+    TransactionId incompleteId = TransactionId.generate();
+
+    HybridTimestamp committedTimestamp = timestamp(100);
+    HybridTimestamp abortedTimestamp = timestamp(200);
+    HybridTimestamp incompleteTimestamp = timestamp(300);
+
+    try (WalManager walManager = new WalManager(walPath)) {
+
+      // Transaction 1: committed
+      walManager.begin(committedId, committedTimestamp);
+      walManager.put(
+          committedId,
+          committedTimestamp,
+          new StringKeySerializer().serialize("committed-key"),
+          new StringValueSerializer().serialize("committed-value"));
+      walManager.commit(committedId, committedTimestamp);
+
+      // Transaction 2: explicitly aborted
+      walManager.begin(abortedId, abortedTimestamp);
+      walManager.put(
+          abortedId,
+          abortedTimestamp,
+          new StringKeySerializer().serialize("aborted-key"),
+          new StringValueSerializer().serialize("aborted-value"));
+      walManager.abort(abortedId, abortedTimestamp);
+
+      // Transaction 3: incomplete — no COMMIT or ABORT record
+      walManager.begin(incompleteId, incompleteTimestamp);
+      walManager.put(
+          incompleteId,
+          incompleteTimestamp,
+          new StringKeySerializer().serialize("incomplete-key"),
+          new StringValueSerializer().serialize("incomplete-value"));
+    }
+
+    // Reopening must replay only the committed transaction.
+    try (WalBackedRocksDbMvccStore<String, String> reopenedStore =
+        WalBackedRocksDbMvccStore.open(
+            databasePath, walPath, new StringKeySerializer(), new StringValueSerializer())) {
+
+      assertEquals(
+          "committed-value", reopenedStore.get("committed-key", committedTimestamp).orElseThrow());
+
+      assertTrue(reopenedStore.get("aborted-key", abortedTimestamp).isEmpty());
+      assertTrue(reopenedStore.get("incomplete-key", incompleteTimestamp).isEmpty());
+    }
+  }
 }
