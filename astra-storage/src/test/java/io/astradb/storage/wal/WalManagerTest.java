@@ -5,7 +5,9 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.astradb.common.time.HybridTimestamp;
 import io.astradb.storage.mvcc.TransactionId;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -122,5 +124,36 @@ class WalManagerTest {
     manager.close();
 
     assertDoesNotThrow(manager::close);
+  }
+
+  @Test
+  void shouldContinueLsnAfterRepairingTornTail() throws IOException {
+
+    try (WalManager manager = new WalManager(walPath)) {
+      manager.begin(transactionId, timestamp);
+      manager.put(transactionId, timestamp, "key".getBytes(), "value".getBytes());
+      manager.commit(transactionId, timestamp);
+    }
+
+    // Simulate a crash during the next record's length-prefix write.
+    Files.write(walPath, new byte[] {0x00, 0x00}, StandardOpenOption.APPEND);
+
+    try (WalManager reopened = new WalManager(walPath)) {
+
+      // The next LSN must continue after the three valid records.
+      assertEquals(4L, reopened.getNextLsn().getValue());
+
+      LogSequenceNumber next = reopened.begin(transactionId, timestamp);
+
+      assertEquals(4L, next.getValue());
+
+      List<WalRecord> records = reopened.readAll();
+
+      assertEquals(4, records.size());
+      assertEquals(1L, records.get(0).getLsn().getValue());
+      assertEquals(2L, records.get(1).getLsn().getValue());
+      assertEquals(3L, records.get(2).getLsn().getValue());
+      assertEquals(4L, records.get(3).getLsn().getValue());
+    }
   }
 }

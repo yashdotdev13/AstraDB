@@ -2,7 +2,11 @@ package io.astradb.storage.wal;
 
 import io.astradb.storage.mvcc.TransactionId;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -50,6 +54,8 @@ public final class WalRecovery {
 
     Objects.requireNonNull(walPath, "WAL path must not be null");
     Objects.requireNonNull(checkpointLsn, "Checkpoint LSN must not be null");
+
+    repairTornTail(walPath);
 
     List<WalRecord> records;
 
@@ -104,5 +110,92 @@ public final class WalRecovery {
     }
 
     return Collections.unmodifiableList(recoveredRecords);
+  }
+
+  /**
+   * Removes an incomplete final WAL record, preserving all complete valid records.
+   *
+   * <p>Complete but corrupted records are not discarded and cause recovery to fail.
+   *
+   * @param walPath path to the WAL file
+   * @throws IOException if the WAL contains a complete invalid record or cannot be repaired
+   */
+  public void repairTornTail(Path walPath) throws IOException {
+    Objects.requireNonNull(walPath, "WAL path must not be null");
+
+    if (!Files.exists(walPath)) {
+      return;
+    }
+
+    final int maxRecordSize = 128 * 1024 * 1024;
+
+    try (FileChannel channel =
+        FileChannel.open(walPath, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+
+      long fileSize = channel.size();
+      long validOffset = 0L;
+
+      while (validOffset < fileSize) {
+        channel.position(validOffset);
+
+        ByteBuffer lengthBuffer = ByteBuffer.allocate(Integer.BYTES);
+        int headerBytesRead = readFullyOrEOF(channel, lengthBuffer);
+
+        // An incomplete length prefix can only be a torn final record.
+        if (headerBytesRead < Integer.BYTES) {
+          channel.truncate(validOffset);
+          channel.force(true);
+          return;
+        }
+
+        lengthBuffer.flip();
+        int recordLength = lengthBuffer.getInt();
+
+        if (recordLength <= 0 || recordLength > maxRecordSize) {
+          throw new IOException("Invalid WAL record length: " + recordLength);
+        }
+
+        long remainingBytes = fileSize - validOffset - Integer.BYTES;
+
+        // The length is valid, but the final record payload is incomplete.
+        if (remainingBytes < recordLength) {
+          channel.truncate(validOffset);
+          channel.force(true);
+          return;
+        }
+
+        ByteBuffer recordBuffer = ByteBuffer.allocate(recordLength);
+        int recordBytesRead = readFullyOrEOF(channel, recordBuffer);
+
+        if (recordBytesRead != recordLength) {
+          throw new IOException("Unable to read complete WAL record");
+        }
+
+        // A complete record must pass checksum and format validation.
+        serializer.deserialize(recordBuffer.array());
+
+        validOffset += Integer.BYTES + recordLength;
+      }
+    }
+  }
+
+  private int readFullyOrEOF(FileChannel channel, ByteBuffer buffer) throws IOException {
+    int totalBytesRead = 0;
+
+    while (buffer.hasRemaining()) {
+      int bytesRead = channel.read(buffer);
+
+      if (bytesRead < 0) {
+        break;
+      }
+
+      if (bytesRead == 0) {
+        continue;
+      }
+
+      totalBytesRead += bytesRead;
+    }
+
+    return totalBytesRead;
   }
 }
