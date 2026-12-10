@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.astradb.common.time.HybridTimestamp;
+import io.astradb.storage.mvcc.TransactionId;
+import io.astradb.storage.wal.WalManager;
 import java.nio.file.Path;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -222,6 +224,39 @@ class WalBackedRocksDbMvccStoreTests {
   void shouldRejectNullTimestampDuringScan() throws Exception {
     try (WalBackedRocksDbMvccStore<String, String> store = openStore()) {
       assertThrows(NullPointerException.class, () -> store.scan(null));
+    }
+  }
+
+  @Test
+  void shouldRecoverDurablyCommittedWalTransactionWhenRocksDbApplicationWasInterrupted()
+      throws Exception {
+
+    Path walPath = tempDir.resolve("store.wal");
+    Path databasePath = tempDir.resolve("rocksdb");
+
+    TransactionId transactionId = TransactionId.generate();
+    HybridTimestamp commitTimestamp = timestamp(100);
+
+    // Simulate a transaction whose WAL commit completed,
+    // but whose RocksDB application never happened.
+    try (WalManager walManager = new WalManager(walPath)) {
+      walManager.begin(transactionId, commitTimestamp);
+      walManager.put(
+          transactionId,
+          commitTimestamp,
+          new StringKeySerializer().serialize(KEY),
+          new StringValueSerializer().serialize("recovered-after-crash"));
+
+      // COMMIT forces the WAL to stable storage.
+      walManager.commit(transactionId, commitTimestamp);
+    }
+
+    // Opening the store must replay the committed transaction.
+    try (WalBackedRocksDbMvccStore<String, String> reopenedStore =
+        WalBackedRocksDbMvccStore.open(
+            databasePath, walPath, new StringKeySerializer(), new StringValueSerializer())) {
+
+      assertEquals("recovered-after-crash", reopenedStore.get(KEY, commitTimestamp).orElseThrow());
     }
   }
 }
