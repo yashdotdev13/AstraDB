@@ -12,6 +12,7 @@ import io.astradb.storage.rocksdb.KeySerializer;
 import io.astradb.storage.rocksdb.StringKeySerializer;
 import io.astradb.storage.rocksdb.StringValueSerializer;
 import io.astradb.storage.rocksdb.WalBackedRocksDbMvccStore;
+import io.astradb.storage.rocksdb.WriteConflictException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Map;
@@ -516,5 +517,149 @@ class TransactionManagerTest {
     assertThrows(UnsupportedOperationException.class, () -> result.put("user:2", "Bob"));
 
     transactionManager.rollback(transaction.getId());
+  }
+
+  @Test
+  void shouldRejectStaleWriteWhenAnotherTransactionCommitsFirst() throws Exception {
+    store.put("account-1", "100", timestampOracle.now());
+
+    Transaction<String, String> first = transactionManager.begin();
+    Transaction<String, String> second = transactionManager.begin();
+
+    first.put("account-1", "200");
+    second.put("account-1", "300");
+
+    transactionManager.commit(first.getId());
+
+    TransactionException exception =
+        assertThrows(TransactionException.class, () -> transactionManager.commit(second.getId()));
+
+    assertTrue(exception.getCause() instanceof WriteConflictException);
+
+    assertEquals(TransactionState.COMMITTED, first.getState());
+    assertEquals(TransactionState.ABORTED, second.getState());
+
+    assertEquals("200", store.get("account-1", timestampOracle.peek()).orElseThrow());
+
+    assertTrue(snapshotManager.isEmpty());
+  }
+
+  @Test
+  void shouldRejectStaleDeleteWhenAnotherTransactionCommitsFirst() throws Exception {
+    store.put("account-1", "100", timestampOracle.now());
+
+    Transaction<String, String> first = transactionManager.begin();
+    Transaction<String, String> second = transactionManager.begin();
+
+    first.put("account-1", "200");
+    second.delete("account-1");
+
+    transactionManager.commit(first.getId());
+
+    TransactionException exception =
+        assertThrows(TransactionException.class, () -> transactionManager.commit(second.getId()));
+
+    assertTrue(exception.getCause() instanceof WriteConflictException);
+
+    assertEquals(TransactionState.COMMITTED, first.getState());
+    assertEquals(TransactionState.ABORTED, second.getState());
+
+    assertEquals("200", store.get("account-1", timestampOracle.peek()).orElseThrow());
+
+    assertTrue(snapshotManager.isEmpty());
+  }
+
+  @Test
+  void shouldAllowConcurrentTransactionsToUpdateDifferentKeys() throws Exception {
+    store.put("account-1", "100", timestampOracle.now());
+    store.put("account-2", "200", timestampOracle.now());
+
+    Transaction<String, String> first = transactionManager.begin();
+    Transaction<String, String> second = transactionManager.begin();
+
+    first.put("account-1", "150");
+    second.put("account-2", "250");
+
+    transactionManager.commit(first.getId());
+    transactionManager.commit(second.getId());
+
+    assertEquals(TransactionState.COMMITTED, first.getState());
+    assertEquals(TransactionState.COMMITTED, second.getState());
+
+    assertEquals("150", store.get("account-1", timestampOracle.peek()).orElseThrow());
+    assertEquals("250", store.get("account-2", timestampOracle.peek()).orElseThrow());
+
+    assertTrue(snapshotManager.isEmpty());
+  }
+
+  @Test
+  void shouldAllowOnlyOneConcurrentTransactionToUpdateSameKey() throws Exception {
+    store.put("account-1", "100", timestampOracle.now());
+
+    Transaction<String, String> first = transactionManager.begin();
+    Transaction<String, String> second = transactionManager.begin();
+
+    first.put("account-1", "200");
+    second.put("account-1", "300");
+
+    CountDownLatch ready = new CountDownLatch(2);
+    CountDownLatch start = new CountDownLatch(1);
+
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+
+    try {
+      Future<Boolean> firstResult =
+          executor.submit(
+              () -> {
+                ready.countDown();
+                start.await();
+
+                try {
+                  transactionManager.commit(first.getId());
+                  return true;
+                } catch (TransactionException exception) {
+                  assertTrue(exception.getCause() instanceof WriteConflictException);
+                  return false;
+                }
+              });
+
+      Future<Boolean> secondResult =
+          executor.submit(
+              () -> {
+                ready.countDown();
+                start.await();
+
+                try {
+                  transactionManager.commit(second.getId());
+                  return true;
+                } catch (TransactionException exception) {
+                  assertTrue(exception.getCause() instanceof WriteConflictException);
+                  return false;
+                }
+              });
+
+      assertTrue(ready.await(5, TimeUnit.SECONDS));
+      start.countDown();
+
+      boolean firstCommitted = firstResult.get(10, TimeUnit.SECONDS);
+      boolean secondCommitted = secondResult.get(10, TimeUnit.SECONDS);
+
+      assertTrue(firstCommitted ^ secondCommitted);
+
+      assertTrue(
+          first.getState() == TransactionState.COMMITTED
+              || first.getState() == TransactionState.ABORTED);
+
+      assertTrue(
+          second.getState() == TransactionState.COMMITTED
+              || second.getState() == TransactionState.ABORTED);
+
+      String finalValue = store.get("account-1", timestampOracle.peek()).orElseThrow();
+
+      assertTrue(finalValue.equals("200") || finalValue.equals("300"));
+      assertTrue(snapshotManager.isEmpty());
+    } finally {
+      executor.shutdownNow();
+    }
   }
 }
