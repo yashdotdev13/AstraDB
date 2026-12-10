@@ -34,6 +34,8 @@ public final class WalManager implements AutoCloseable {
     this.walPath = Objects.requireNonNull(walPath, "WAL path must not be null");
     this.serializer = new WalRecordSerializer();
 
+    new WalRecovery().repairTornTail(walPath);
+
     this.writer = new WalWriter(walPath, serializer);
     this.nextLsn = writer.getNextLsn().getValue();
     this.managerLock = new ReentrantLock();
