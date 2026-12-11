@@ -158,6 +158,21 @@ public final class Transaction<K, V> {
     state = TransactionState.IN_DOUBT;
   }
 
+  public synchronized void resolveInDoubtAsCommitted() {
+    if (state != TransactionState.IN_DOUBT) {
+      throw new IllegalStateException("Only IN_DOUBT transactions can be resolved as COMMITTED");
+    }
+    state = TransactionState.COMMITTED;
+  }
+
+  public synchronized void resolveInDoubtAsAborted() {
+    if (state != TransactionState.IN_DOUBT) {
+      throw new IllegalStateException("Only IN_DOUBT transactions can be resolved as ABORTED");
+    }
+    state = TransactionState.ABORTED;
+    pendingMutations.clear();
+  }
+
   private void ensureActive() {
     requireState(TransactionState.ACTIVE);
   }

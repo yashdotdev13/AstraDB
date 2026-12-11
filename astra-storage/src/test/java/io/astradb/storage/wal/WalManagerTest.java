@@ -156,4 +156,25 @@ class WalManagerTest {
       assertEquals(4L, records.get(3).getLsn().getValue());
     }
   }
+
+  @Test
+  void shouldRecoverWriterAndPreserveRecordsAndLsn() throws IOException {
+    try (WalManager manager = new WalManager(walPath)) {
+      manager.begin(transactionId, timestamp);
+      manager.put(transactionId, timestamp, "key".getBytes(), "value".getBytes());
+
+      manager.recoverWriter();
+
+      // Existing records must remain intact.
+      List<WalRecord> records = manager.readAll();
+      assertEquals(2, records.size());
+
+      assertEquals(1L, records.get(0).getLsn().getValue());
+      assertEquals(2L, records.get(1).getLsn().getValue());
+
+      // New writes must continue from the next LSN.
+      LogSequenceNumber next = manager.begin(transactionId, timestamp);
+      assertEquals(3L, next.getValue());
+    }
+  }
 }
