@@ -20,39 +20,75 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class WalWriter implements AutoCloseable {
 
   private final Path walPath;
-  private final FileChannel channel;
+  private final WalChannel channel;
   private final WalRecordSerializer serializer;
   private final ReentrantLock writeLock;
 
   private long nextLsn;
   private volatile boolean closed;
+  private volatile boolean poisoned;
 
   /**
-   * Creates a WAL writer.
+   * Creates a WAL writer backed by a real file channel.
    *
    * @param walPath path to the WAL file
    * @param serializer WAL record serializer
    * @throws IOException if the WAL file cannot be opened
    */
   public WalWriter(Path walPath, WalRecordSerializer serializer) throws IOException {
+    this(walPath, serializer, openChannel(walPath, serializer));
+  }
+
+  /**
+   * Creates a WAL writer with an injectable channel.
+   *
+   * <p>This constructor is package-private and intended for deterministic I/O failure tests.
+   */
+  WalWriter(Path walPath, WalRecordSerializer serializer, WalChannel channel) throws IOException {
     this.walPath = Objects.requireNonNull(walPath, "WAL path must not be null");
     this.serializer = Objects.requireNonNull(serializer, "Serializer must not be null");
+    this.channel = Objects.requireNonNull(channel, "Channel must not be null");
+
+    this.writeLock = new ReentrantLock();
+    this.nextLsn = determineNextLsn();
+    this.closed = false;
+    this.poisoned = false;
+  }
+
+  private static WalChannel openChannel(Path walPath, WalRecordSerializer serializer)
+      throws IOException {
+
+    Objects.requireNonNull(walPath, "WAL path must not be null");
+    Objects.requireNonNull(serializer, "Serializer must not be null");
 
     Path parent = walPath.toAbsolutePath().getParent();
     if (parent != null) {
       Files.createDirectories(parent);
     }
 
-    this.channel =
+    FileChannel fileChannel =
         FileChannel.open(
             walPath,
             StandardOpenOption.CREATE,
             StandardOpenOption.WRITE,
             StandardOpenOption.APPEND);
 
-    this.writeLock = new ReentrantLock();
-    this.nextLsn = determineNextLsn();
-    this.closed = false;
+    return new WalChannel() {
+      @Override
+      public int write(ByteBuffer buffer) throws IOException {
+        return fileChannel.write(buffer);
+      }
+
+      @Override
+      public void force(boolean metadata) throws IOException {
+        fileChannel.force(metadata);
+      }
+
+      @Override
+      public void close() throws IOException {
+        fileChannel.close();
+      }
+    };
   }
 
   /**
@@ -85,30 +121,35 @@ public final class WalWriter implements AutoCloseable {
       ensureOpen();
 
       LogSequenceNumber lsn = LogSequenceNumber.of(nextLsn);
-
       WalRecord record = createRecord(lsn, transactionId, type, timestamp, key, value);
 
+      // Serialization happens before physical I/O. Serialization failures do not poison the
+      // writer because no bytes have been written to the WAL.
       byte[] serialized = serializer.serialize(record);
+
       ByteBuffer lengthBuffer = ByteBuffer.allocate(Integer.BYTES);
       lengthBuffer.putInt(serialized.length);
       lengthBuffer.flip();
 
-      while (lengthBuffer.hasRemaining()) {
-        channel.write(lengthBuffer);
-      }
+      try {
+        while (lengthBuffer.hasRemaining()) {
+          channel.write(lengthBuffer);
+        }
 
-      ByteBuffer recordBuffer = ByteBuffer.wrap(serialized);
+        ByteBuffer recordBuffer = ByteBuffer.wrap(serialized);
+        while (recordBuffer.hasRemaining()) {
+          channel.write(recordBuffer);
+        }
 
-      while (recordBuffer.hasRemaining()) {
-        channel.write(recordBuffer);
-      }
-
-      if (force) {
-        channel.force(true);
+        if (force) {
+          channel.force(true);
+        }
+      } catch (IOException e) {
+        poisoned = true;
+        throw e;
       }
 
       nextLsn++;
-
       return lsn;
     } finally {
       writeLock.unlock();
@@ -124,7 +165,55 @@ public final class WalWriter implements AutoCloseable {
     writeLock.lock();
     try {
       ensureOpen();
+
+      try {
+        channel.force(true);
+      } catch (IOException e) {
+        poisoned = true;
+        throw e;
+      }
+    } finally {
+      writeLock.unlock();
+    }
+  }
+
+  /**
+   * Attempts to force WAL contents to stable storage during recovery.
+   *
+   * <p>This operation is allowed even when the writer is poisoned.
+   *
+   * @throws IOException if the writer is closed or forcing fails
+   */
+  public void forceForRecovery() throws IOException {
+    writeLock.lock();
+    try {
+      if (closed) {
+        throw new IOException("WAL writer is already closed");
+      }
+
       channel.force(true);
+    } finally {
+      writeLock.unlock();
+    }
+  }
+
+  /**
+   * Closes the writer after recovery has successfully forced its contents.
+   *
+   * @throws IOException if closing the channel fails
+   */
+  public void closeAfterRecoveryForce() throws IOException {
+    writeLock.lock();
+    try {
+      if (closed) {
+        return;
+      }
+
+      try {
+        channel.close();
+      } finally {
+        closed = true;
+      }
     } finally {
       writeLock.unlock();
     }
@@ -172,6 +261,9 @@ public final class WalWriter implements AutoCloseable {
     if (closed) {
       throw new IOException("WAL writer is already closed");
     }
+    if (poisoned) {
+      throw new IOException("WAL writer is in a failed state and requires recovery");
+    }
   }
 
   private long determineNextLsn() throws IOException {
@@ -191,6 +283,11 @@ public final class WalWriter implements AutoCloseable {
     }
   }
 
+  /**
+   * Returns the next LSN that will be assigned.
+   *
+   * @return next log sequence number
+   */
   public LogSequenceNumber getNextLsn() {
     writeLock.lock();
     try {
@@ -203,16 +300,38 @@ public final class WalWriter implements AutoCloseable {
   /**
    * Closes the WAL writer.
    *
-   * @throws IOException if closing the WAL file fails
+   * @throws IOException if forcing or closing the WAL file fails
    */
   @Override
   public void close() throws IOException {
     writeLock.lock();
     try {
-      if (!closed) {
+      if (closed) {
+        return;
+      }
+
+      IOException failure = null;
+
+      try {
         channel.force(true);
+      } catch (IOException e) {
+        failure = e;
+      }
+
+      try {
         channel.close();
+      } catch (IOException e) {
+        if (failure == null) {
+          failure = e;
+        } else {
+          failure.addSuppressed(e);
+        }
+      } finally {
         closed = true;
+      }
+
+      if (failure != null) {
+        throw failure;
       }
     } finally {
       writeLock.unlock();

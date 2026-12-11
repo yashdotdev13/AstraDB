@@ -205,9 +205,31 @@ public final class WalBackedRocksDbMvccStore<K, V> implements AutoCloseable {
       HybridTimestamp commitTimestamp)
       throws RocksDBException, IOException {
 
+    applyBatch(operations, readTimestamp, commitTimestamp, TransactionId.generate());
+  }
+
+  /**
+   * Validates transaction write conflicts and applies mutations using the supplied transaction ID.
+   *
+   * @param operations mutations to apply
+   * @param readTimestamp transaction snapshot timestamp
+   * @param commitTimestamp transaction commit timestamp
+   * @param transactionId transaction identifier used in the WAL
+   * @throws RocksDBException if reading the current version fails
+   * @throws IOException if WAL writing fails
+   * @throws WriteConflictException if a key was modified after the snapshot
+   */
+  public synchronized void applyBatch(
+      List<BatchOperation<K, V>> operations,
+      HybridTimestamp readTimestamp,
+      HybridTimestamp commitTimestamp,
+      TransactionId transactionId)
+      throws RocksDBException, IOException {
+
     Objects.requireNonNull(operations, "Operations must not be null");
     Objects.requireNonNull(readTimestamp, "Read timestamp must not be null");
     Objects.requireNonNull(commitTimestamp, "Commit timestamp must not be null");
+    Objects.requireNonNull(transactionId, "Transaction ID must not be null");
 
     if (operations.isEmpty()) {
       throw new IllegalArgumentException("Batch must contain at least one operation");
@@ -217,7 +239,6 @@ public final class WalBackedRocksDbMvccStore<K, V> implements AutoCloseable {
       Objects.requireNonNull(operation, "Batch operation must not be null");
 
       K key = Objects.requireNonNull(operation.getKey(), "Batch key must not be null");
-
       VersionChain<V> chain = store.readVersionChainForKey(key);
 
       if (!chain.isEmpty()) {
@@ -234,7 +255,8 @@ public final class WalBackedRocksDbMvccStore<K, V> implements AutoCloseable {
         }
       }
     }
-    applyBatch(operations, commitTimestamp);
+
+    applyBatch(operations, commitTimestamp, transactionId);
   }
 
   /**
@@ -249,8 +271,25 @@ public final class WalBackedRocksDbMvccStore<K, V> implements AutoCloseable {
       List<BatchOperation<K, V>> operations, HybridTimestamp timestamp)
       throws RocksDBException, IOException {
 
+    applyBatch(operations, timestamp, TransactionId.generate());
+  }
+
+  /**
+   * Atomically applies mutations using the supplied transaction ID.
+   *
+   * @param operations mutations to apply
+   * @param timestamp transaction timestamp
+   * @param transactionId transaction identifier used in the WAL
+   * @throws RocksDBException if RocksDB application fails
+   * @throws IOException if WAL writing fails
+   */
+  public synchronized void applyBatch(
+      List<BatchOperation<K, V>> operations, HybridTimestamp timestamp, TransactionId transactionId)
+      throws RocksDBException, IOException {
+
     Objects.requireNonNull(operations, "Operations must not be null");
     Objects.requireNonNull(timestamp, "Timestamp must not be null");
+    Objects.requireNonNull(transactionId, "Transaction ID must not be null");
 
     if (operations.isEmpty()) {
       throw new IllegalArgumentException("Batch must contain at least one operation");
@@ -279,8 +318,6 @@ public final class WalBackedRocksDbMvccStore<K, V> implements AutoCloseable {
       serializedOperations.add(
           new SerializedBatchOperation<>(operation.getType(), key, serializedKey, serializedValue));
     }
-
-    TransactionId transactionId = TransactionId.generate();
 
     walManager.begin(transactionId, timestamp);
 
@@ -396,6 +433,120 @@ public final class WalBackedRocksDbMvccStore<K, V> implements AutoCloseable {
         applyRecoveredBatch(operations, transactionTimestamp);
       }
     }
+  }
+
+  /**
+   * Resolves the durable outcome of a transaction whose commit operation returned an error.
+   *
+   * <p>The WAL is forced and repaired before it is inspected. A committed transaction is replayed
+   * idempotently into RocksDB. If no COMMIT record exists after successful WAL validation, the
+   * transaction is known not to have committed.
+   *
+   * @param transactionId transaction to resolve
+   * @return true if the transaction committed, false if it did not commit
+   * @throws IOException if WAL durability or validation cannot be established
+   * @throws RocksDBException if replay into RocksDB fails
+   */
+  public synchronized boolean resolveInDoubt(TransactionId transactionId)
+      throws IOException, RocksDBException {
+
+    Objects.requireNonNull(transactionId, "Transaction ID must not be null");
+
+    // Establish the durability boundary before interpreting the WAL.
+    walManager.recoverWriter();
+
+    // Read the complete WAL, not only records after the checkpoint. The WAL is not truncated,
+    // and a checkpoint may already contain this transaction's effects.
+    List<WalRecord> records = walManager.readAll();
+
+    List<WalRecord> transactionRecords = new ArrayList<>();
+
+    boolean begun = false;
+    boolean committed = false;
+    boolean aborted = false;
+    boolean terminal = false;
+    HybridTimestamp transactionTimestamp = null;
+
+    for (WalRecord record : records) {
+      if (!transactionId.equals(record.getTransactionId())) {
+        continue;
+      }
+
+      if (terminal) {
+        throw new IOException(
+            "WAL contains records after transaction completion: " + transactionId);
+      }
+
+      WalRecordType type = record.getType();
+
+      if (!begun) {
+        if (type != WalRecordType.BEGIN) {
+          throw new IOException("Transaction WAL does not start with BEGIN: " + transactionId);
+        }
+        begun = true;
+        transactionTimestamp = record.getTimestamp();
+        transactionRecords.add(record);
+        continue;
+      }
+
+      if (type != WalRecordType.COMMIT
+          && type != WalRecordType.ABORT
+          && !transactionTimestamp.equals(record.getTimestamp())) {
+        throw new IOException("Inconsistent timestamps within WAL transaction: " + transactionId);
+      }
+
+      transactionRecords.add(record);
+
+      switch (type) {
+        case BEGIN:
+          throw new IOException("Duplicate BEGIN record for transaction: " + transactionId);
+
+        case PUT:
+        case DELETE:
+          break;
+
+        case COMMIT:
+          committed = true;
+          terminal = true;
+          break;
+
+        case ABORT:
+          aborted = true;
+          terminal = true;
+          break;
+
+        default:
+          throw new IOException("Unsupported WAL record type: " + type);
+      }
+    }
+
+    // No BEGIN or no COMMIT means the transaction did not reach a durable commit.
+    if (!begun || !committed) {
+      return false;
+    }
+
+    if (aborted) {
+      throw new IOException("Transaction contains both COMMIT and ABORT records: " + transactionId);
+    }
+
+    List<BatchOperation<K, V>> operations = new ArrayList<>();
+
+    for (WalRecord record : transactionRecords) {
+      if (record.getType() == WalRecordType.PUT) {
+        K key = keySerializer.deserialize(record.getKey());
+        V value = valueSerializer.deserialize(record.getValue());
+        operations.add(BatchOperation.put(key, value));
+      } else if (record.getType() == WalRecordType.DELETE) {
+        K key = keySerializer.deserialize(record.getKey());
+        operations.add(BatchOperation.delete(key));
+      }
+    }
+
+    if (!operations.isEmpty()) {
+      applyRecoveredBatch(operations, transactionTimestamp);
+    }
+
+    return true;
   }
 
   /** Applies a recovered transaction atomically, skipping identical existing versions. */

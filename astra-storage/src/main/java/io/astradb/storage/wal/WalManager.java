@@ -18,7 +18,7 @@ public final class WalManager implements AutoCloseable {
 
   private final Path walPath;
   private final WalRecordSerializer serializer;
-  private final WalWriter writer;
+  private WalWriter writer;
   private final ReentrantLock managerLock;
 
   private long nextLsn;
@@ -170,10 +170,15 @@ public final class WalManager implements AutoCloseable {
    * @throws IOException if reading fails
    */
   public List<WalRecord> readAll() throws IOException {
-    ensureOpen();
+    managerLock.lock();
+    try {
+      ensureOpen();
 
-    try (WalReader reader = new WalReader(walPath, serializer)) {
-      return reader.readAll();
+      try (WalReader reader = new WalReader(walPath, serializer)) {
+        return reader.readAll();
+      }
+    } finally {
+      managerLock.unlock();
     }
   }
 
@@ -187,6 +192,33 @@ public final class WalManager implements AutoCloseable {
     try {
       ensureOpen();
       writer.flush();
+    } finally {
+      managerLock.unlock();
+    }
+  }
+
+  /**
+   * Recovers the WAL writer after an uncertain write or force failure.
+   *
+   * @throws IOException if durability cannot be established or recovery fails
+   */
+  public void recoverWriter() throws IOException {
+    managerLock.lock();
+    try {
+      ensureOpen();
+
+      // First establish whether the existing WAL contents are durable.
+      writer.forceForRecovery();
+
+      // Close the old writer before repairing and reopening the WAL.
+      writer.closeAfterRecoveryForce();
+
+      // Remove only an incomplete trailing WAL record.
+      new WalRecovery().repairTornTail(walPath);
+
+      // Reopen the writer using the last valid LSN.
+      writer = new WalWriter(walPath, serializer);
+      nextLsn = writer.getNextLsn().getValue();
     } finally {
       managerLock.unlock();
     }

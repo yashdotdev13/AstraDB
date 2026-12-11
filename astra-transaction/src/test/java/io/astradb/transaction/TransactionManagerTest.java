@@ -22,6 +22,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -752,5 +753,74 @@ class TransactionManagerTest {
 
     assertEquals("OFF", store.get("doctor-A", timestampOracle.now()).orElseThrow());
     assertEquals("OFF", store.get("doctor-B", timestampOracle.now()).orElseThrow());
+  }
+
+  @Test
+  void shouldResolveInDoubtTransactionWhenWalCommitIsDurable() throws Exception {
+    AtomicInteger serializationCount = new AtomicInteger();
+
+    KeySerializer<String> failingKeySerializer =
+        new KeySerializer<>() {
+          @Override
+          public byte[] serialize(String key) {
+            int invocation = serializationCount.incrementAndGet();
+
+            // 1: Write-conflict validation
+            // 2: WAL mutation serialization
+            // 3: RocksDB batch preparation, after durable WAL COMMIT
+            if (invocation == 3) {
+              throw new IllegalStateException(
+                  "Simulated RocksDB application failure after WAL commit");
+            }
+
+            return key.getBytes(StandardCharsets.UTF_8);
+          }
+
+          @Override
+          public String deserialize(byte[] bytes) {
+            return new String(bytes, StandardCharsets.UTF_8);
+          }
+        };
+
+    failureStore =
+        WalBackedRocksDbMvccStore.open(
+            tempDir.resolve("failure-rocksdb"),
+            tempDir.resolve("failure-store.wal"),
+            failingKeySerializer,
+            new StringValueSerializer());
+
+    TransactionManager<String, String> manager =
+        new TransactionManager<>(failureStore, timestampOracle, snapshotManager);
+
+    Transaction<String, String> transaction = manager.begin();
+    transaction.put("key", "value");
+
+    // The WAL COMMIT succeeds, but applying the batch to RocksDB fails.
+    assertThrows(TransactionException.class, () -> manager.commit(transaction.getId()));
+
+    assertEquals(3, serializationCount.get());
+
+    // The outcome must remain uncertain until recovery resolves it.
+    assertEquals(TransactionState.IN_DOUBT, transaction.getState());
+    assertEquals(1, snapshotManager.size());
+    assertEquals(transaction.getId(), manager.getTransaction(transaction.getId()).getId());
+
+    // An IN_DOUBT transaction cannot be rolled back or modified.
+    assertThrows(TransactionException.class, () -> manager.rollback(transaction.getId()));
+
+    assertThrows(TransactionException.class, () -> transaction.put("another-key", "another-value"));
+
+    // Recover from the durable WAL COMMIT and replay the missing RocksDB write.
+    manager.resolveInDoubt(transaction.getId());
+
+    assertEquals(TransactionState.COMMITTED, transaction.getState());
+
+    // Verify the committed value is now visible.
+    assertEquals("value", failureStore.get("key", timestampOracle.peek()).orElseThrow());
+
+    // Resolution must release the snapshot and remove the active transaction.
+    assertTrue(snapshotManager.isEmpty());
+
+    assertThrows(TransactionException.class, () -> manager.getTransaction(transaction.getId()));
   }
 }

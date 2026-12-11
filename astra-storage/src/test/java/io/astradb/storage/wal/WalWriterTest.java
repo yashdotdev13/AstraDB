@@ -5,8 +5,11 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.astradb.common.time.HybridTimestamp;
 import io.astradb.storage.mvcc.TransactionId;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -129,6 +132,140 @@ class WalWriterTest {
       assertThrows(
           NullPointerException.class,
           () -> writer.append(transactionId, WalRecordType.BEGIN, null, null, null, false));
+    }
+  }
+
+  @Test
+  void shouldPoisonWriterWhenPhysicalWriteFails() throws IOException {
+    FileChannel fileChannel =
+        FileChannel.open(
+            walPath,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE,
+            StandardOpenOption.APPEND);
+
+    // The first write stores the record length. The second write fails while writing
+    // the serialized record, simulating a torn WAL record.
+    FailingWalChannel failingChannel = new FailingWalChannel(fileChannel, 2, 0);
+    WalWriter writer = new WalWriter(walPath, serializer, failingChannel);
+
+    assertThrows(
+        IOException.class,
+        () -> writer.append(transactionId, WalRecordType.BEGIN, timestamp, null, null, false));
+
+    assertEquals(1L, writer.getNextLsn().getValue());
+
+    // A poisoned writer must reject further normal appends.
+    assertThrows(
+        IOException.class,
+        () -> writer.append(transactionId, WalRecordType.COMMIT, timestamp, null, null, false));
+
+    // Recovery force is permitted even when the writer is poisoned.
+    assertDoesNotThrow(writer::forceForRecovery);
+    assertDoesNotThrow(writer::closeAfterRecoveryForce);
+  }
+
+  @Test
+  void shouldPoisonWriterWhenAppendForceFails() throws IOException {
+    FileChannel fileChannel =
+        FileChannel.open(
+            walPath,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE,
+            StandardOpenOption.APPEND);
+
+    // The record is written, but its requested durability force fails.
+    FailingWalChannel failingChannel = new FailingWalChannel(fileChannel, 0, 1);
+    WalWriter writer = new WalWriter(walPath, serializer, failingChannel);
+
+    assertThrows(
+        IOException.class,
+        () -> writer.append(transactionId, WalRecordType.BEGIN, timestamp, null, null, true));
+
+    // The failed append must not advance the in-memory LSN.
+    assertEquals(1L, writer.getNextLsn().getValue());
+
+    assertThrows(
+        IOException.class,
+        () -> writer.append(transactionId, WalRecordType.COMMIT, timestamp, null, null, false));
+
+    // The injected force failure happens only once. Recovery force should now succeed.
+    assertDoesNotThrow(writer::forceForRecovery);
+    assertDoesNotThrow(writer::closeAfterRecoveryForce);
+
+    // The complete record is present in the WAL despite the original force failure.
+    try (WalReader reader = new WalReader(walPath, serializer)) {
+      WalRecord recovered = reader.readNext();
+
+      assertNotNull(recovered);
+      assertEquals(WalRecordType.BEGIN, recovered.getType());
+      assertEquals(transactionId, recovered.getTransactionId());
+      assertNull(reader.readNext());
+    }
+  }
+
+  @Test
+  void shouldPoisonWriterWhenFlushForceFails() throws IOException {
+    FileChannel fileChannel =
+        FileChannel.open(
+            walPath,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE,
+            StandardOpenOption.APPEND);
+
+    FailingWalChannel failingChannel = new FailingWalChannel(fileChannel, 0, 1);
+    WalWriter writer = new WalWriter(walPath, serializer, failingChannel);
+
+    writer.append(transactionId, WalRecordType.BEGIN, timestamp, null, null, false);
+
+    assertThrows(IOException.class, writer::flush);
+
+    assertThrows(
+        IOException.class,
+        () -> writer.append(transactionId, WalRecordType.COMMIT, timestamp, null, null, false));
+
+    assertDoesNotThrow(writer::forceForRecovery);
+    assertDoesNotThrow(writer::closeAfterRecoveryForce);
+  }
+
+  /** Delegates to a real file channel while injecting a configured write or force failure. */
+  private static final class FailingWalChannel implements WalChannel {
+
+    private final FileChannel delegate;
+    private final int failOnWriteCall;
+    private int writeCalls;
+    private int remainingForceFailures;
+
+    private FailingWalChannel(FileChannel delegate, int failOnWriteCall, int forceFailures) {
+      this.delegate = delegate;
+      this.failOnWriteCall = failOnWriteCall;
+      this.remainingForceFailures = forceFailures;
+    }
+
+    @Override
+    public int write(ByteBuffer buffer) throws IOException {
+      writeCalls++;
+
+      if (failOnWriteCall > 0 && writeCalls == failOnWriteCall) {
+        throw new IOException("Injected WAL write failure");
+      }
+
+      return delegate.write(buffer);
+    }
+
+    @Override
+    public void force(boolean metadata) throws IOException {
+      if (remainingForceFailures > 0) {
+        remainingForceFailures--;
+        throw new IOException("Injected WAL force failure");
+      }
+
+      delegate.force(metadata);
+    }
+
+    @Override
+    public void close() throws IOException {
+      delegate.close();
     }
   }
 }

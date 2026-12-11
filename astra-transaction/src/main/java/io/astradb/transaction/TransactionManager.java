@@ -141,7 +141,8 @@ public final class TransactionManager<K, V> {
       }
 
       try {
-        store.applyBatch(operations, transaction.getReadTimestamp(), commitTimestamp);
+        store.applyBatch(
+            operations, transaction.getReadTimestamp(), commitTimestamp, transaction.getId());
       } catch (WriteConflictException exception) {
         transaction.markAborted();
         complete(transactionId);
@@ -157,6 +158,54 @@ public final class TransactionManager<K, V> {
 
       transaction.markCommitted();
       complete(transactionId);
+    }
+  }
+
+  /**
+   * Resolves a transaction previously marked IN_DOUBT.
+   *
+   * <p>A durable COMMIT is replayed if necessary before the transaction is marked committed. If no
+   * durable COMMIT exists after successful WAL verification, the transaction is marked aborted. Any
+   * failure leaves the transaction registered and IN_DOUBT so resolution can be retried.
+   *
+   * @param transactionId transaction identity
+   * @return resolved transaction state
+   */
+  public TransactionState resolveInDoubt(TransactionId transactionId) {
+    Objects.requireNonNull(transactionId, "Transaction ID must not be null");
+
+    Transaction<K, V> transaction = getTransaction(transactionId);
+
+    synchronized (transaction) {
+      if (transaction.getState() != TransactionState.IN_DOUBT) {
+        throw new TransactionException(
+            "Transaction is not IN_DOUBT: "
+                + transactionId
+                + " (state: "
+                + transaction.getState()
+                + ")");
+      }
+
+      try {
+        boolean committed = store.resolveInDoubt(transactionId);
+
+        if (committed) {
+          transaction.resolveInDoubtAsCommitted();
+        } else {
+          transaction.resolveInDoubtAsAborted();
+        }
+
+        TransactionState resolvedState = transaction.getState();
+
+        // Remove the transaction and release its snapshot only after the outcome is established.
+        complete(transactionId);
+
+        return resolvedState;
+      } catch (RocksDBException | IOException | RuntimeException exception) {
+        // Keep it registered and IN_DOUBT. A later call can retry resolution.
+        throw new TransactionException(
+            "Failed to resolve transaction outcome: " + transactionId, exception);
+      }
     }
   }
 
